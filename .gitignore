@@ -1,0 +1,5 @@
+plugin/src/*.o
+plugin/src/exports.c
+plugin/*.elf
+plugin/rbmulti.prx
+__pycache__/

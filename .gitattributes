@@ -1,0 +1,6 @@
+# Scripts de Linux/WSL/Deck y compilación: siempre con saltos LF
+*.sh text eol=lf
+*.S text eol=lf
+Makefile text eol=lf
+# Binarios
+*.prx binary
