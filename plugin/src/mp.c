@@ -34,11 +34,12 @@ static void apply_peer_release(int t);
 static void cx_on_note(int hit);
 static void cx_on_phrase(void);
 static void peer_claimed(int t);
-static void snow_phrase(void);
+static void snow_phrase(int mine);
 static int cx_on(u32 g, int type);
 static void cx_on_bomb(int holder, int id);
 static void cx_reset(void);
 static void night_line(char *b, int n);
+static int fmt_pts(char *b, int n, u32 v);
 static int echo_frames;
 
 typedef struct { u8 slot, track; s16 pad; s32 a2, a3; float ms; } Event;
@@ -71,7 +72,7 @@ typedef struct {
     // setlist por turnos: la canción que propone el invitado / el anfitrión no la tiene
     u8 turns, pick_rev, pick_diff, pick_nack;
     u32 pick_hash;
-    u16 night_songs, pad3;
+    u16 night_songs; u8 versus, pad3;    // versus: 0 = COOP, 1 = VERSUS (lo elige el anfitrión)
     // estadísticas de la canción (resumen del final)
     u32 st_hits, st_notes, st_phrases, st_cx_pts;
     u8 st_cx_wins, st_booms, st_cx_seen, st_final;
@@ -84,6 +85,7 @@ typedef struct {
 } Pkt;
 
 #define PF_CONTROLS 1                 // flags: estoy en la pantalla de controles (no se puede reanudar)
+#define PF_SOLO     2                 // flags: VERSUS, estoy en mi solo (el otro no lo ve; el caos espera)
 #define PKT_HEAD ((int)(sizeof(Pkt) - sizeof(Event) * MAX_EV))
 
 // ---- estado ----
@@ -111,7 +113,8 @@ static int link_dots;
 
 static Event ring[EVRING]; static u16 out_head, peer_ack, in_expect;
 static u32 n_sent_ev, n_applied_ev, n_dropped_ev;
-#define SCORE_GAIN_PCT 65    // ganancia global de puntos en multijugador (con 2 jugadores las estrellas llegaban demasiado pronto)
+#define SCORE_GAIN_PCT (versus ? 130 : 65)   // COOP: con 2 jugadores las estrellas llegaban demasiado pronto. VERSUS: el doble, porque
+                                             // cada uno va solo contra los mismos umbrales (igual de difícil que en COOP)
 static u32 gain_rem;
 static u32 own_score, score_written;      // puntuación: cada juego solo suma su pista activa; se muestra la suma
 static int drift_avg, drift_cool, n_stalls;
@@ -121,16 +124,29 @@ static int mult_mismatch;
 #define DBL_WINDOW_MS 1000
 #define DBL_MULT      20
 #define EXT_MULT_X5   11       // lo que da el juego con éxtasis a x5
-static int solo_trk = -1;
+static int solo_trk = -1, solo_lost;
+static void dia_forget(void); static int dia_prepare(void); static void dia_coin(int cx, int cy, int sz, int i, int dia); static void dia_shine(int f);
+static int dia_nc;
 static int dia_frames = -1;    // estrellas de diamante: fotogramas desde que se consiguieron (-1 = no)
 // duelo de solos: en cada solo tocan los dos la pista del solo, cada uno en su consola, y al final se comparan
 static u8 duel_mode, duel_id;
+// COOP / VERSUS (desde la v12). COOP: puntos, estrellas, multiplicador y caídas compartidos. VERSUS: cada consola lleva los
+// suyos (los eventos del compañero solo sirven para ver y oír sus pistas); quien cae, pierde, y el otro acaba la canción.
+static u8 versus;
+static int ver_bad;                    // he oído a alguien con otra versión del protocolo
+static int ko_seen;                    // VERSUS: ya he avisado de que el compañero ha caído
+static u32 star_tg[6]; static int star_n, star_dia;   // COOP: umbrales y estrellas conseguidas (para el resumen)
 static int duel_wait = -1, duel_anim = -1, duel_my_pct, duel_peer_pct, duel_my_hits, duel_peer_hits, duel_trk_shown;
 static int duel_track(void) {   // pista del solo en duelo, o -1
     u32 g = game_ptr();
     if (!duel_mode || !g || !(GAME_FLAGS(g) & 0x10)) return -1;
     int t = (int)R32(g + 0x678);
     return t >= 0 && t < 4 ? t : -1;
+}
+static int in_song_phase(void);
+// VERSUS sin duelo: cada uno toca sus solos y el otro ni se entera (su canción sigue y no se queda atrás en puntos).
+int mp_hide_solo(int track) {
+    return versus && !duel_mode && in_song_phase() && track >= 0 && track < 4 && !(my_mask & (1 << track));
 }
 static u32 g_dbg_force_song;   // pruebas: canción que elige el anfitrión (mpdbg cmd 12 <hash>)
 static int my_ext_on, dbl_on, dbl_frames; static s32 my_ext_start;
@@ -191,7 +207,7 @@ static void turbo_set(int on) {
 static struct { u8 id, type, target, arg; s32 start; int dur; } cx;   // arg: número de los dados   // target: bits de rol (1 anfitrión, 2 invitado)
 static u8 cx_started, cx_ended;          // id del efecto ya empezado / terminado aquí
 static s32 cx_next_at; static u8 cx_last;
-static float fsin(float x); static float fcos(float x);
+static float fsin(float x); static float fcos(float x); static float ease_out(float t);
 // ---- FOTOSENSIBILIDAD (petición del usuario): nada de destellos a pantalla completa ni de encender/apagar.
 // Lo que late, late con wave8 (onda suave; periodo >= 30 fotogramas → 2 Hz como mucho). El «golpe» se hace con
 // movimiento (escala que rebota, sacudida), nunca con luz.
@@ -219,8 +235,9 @@ static u32 st_hits, st_notes, st_phrases, st_cx_pts, st_cx_wins, st_booms, st_cx
 // estadísticas ampliadas del resumen ([0] = yo, [1] = compañero). Todo se cuenta aquí: lo del compañero con sus
 // paquetes (racha, éxtasis activo, puntos) y con los eventos de ayuda que recibo (no cambia el protocolo).
 #define GR_MAX 32                                   // muestras de la gráfica (al llenarse se juntan de dos en dos)
-static u32 gr_me[GR_MAX], gr_pe[GR_MAX]; static int gr_n, gr_step; static s32 gr_end_ms;
+static u32 gr_me[GR_MAX], gr_pe[GR_MAX]; static int gr_n, gr_step, sum_secs; static s32 gr_end_ms;   // sum_secs: segundos REALES de canción (GAME_TIME_MS va con el tempo)
 static u32 st_best[2], st_ext_uses[2], st_give[2], st_resc[2], st_sos[2]; static int st_ext_prev[2];
+static int fin_f;                                   // fotogramas del final de VERSUS (quién gana y por qué)
 static int sum_f, sum_rel;                          // fotogramas del resumen / esperar a soltar tras cerrarlo
 #define SUM_BTNS (PSP_CTRL_CROSS | PSP_CTRL_CIRCLE | PSP_CTRL_SELECT | PSP_CTRL_START)
 static int echo_trk;
@@ -230,7 +247,7 @@ static void cx_reset(void) {
     memset(&cx, 0, sizeof(cx)); cx_started = cx_ended = 0; cx_next_at = -1; cx_last = 0;
     cx_res_wait = -1; bomb_holder = 0; bomb_streak = 0; boom_frames = 0;
     st_hits = st_notes = st_phrases = st_cx_pts = st_cx_wins = st_booms = st_cx_seen = 0;
-    gr_n = 0; gr_step = 4000; gr_end_ms = 0;
+    gr_n = 0; gr_step = 4000; gr_end_ms = 0; sum_secs = 0;
     for (int i = 0; i < 2; i++) st_best[i] = st_ext_uses[i] = st_give[i] = st_resc[i] = st_sos[i] = st_ext_prev[i] = 0;
     echo_frames = 0;
 }
@@ -238,6 +255,7 @@ static void cx_reset(void) {
 // setlist por turnos (canción del anfitrión, canción del invitado…) y marcador de toda la noche
 static u8 turns, pick_rev, pick_diff, pick_nack, pick_seen, nack_seen, host_nav;
 static u32 pick_hash;
+static int night_vs;                   // canciones de la noche jugadas en VERSUS
 static int night_songs, night_done, night_mvp[2], summary_on;   // [0] = yo, [1] = compañero
 static u32 night_pts[2];
 static int pk_stage, pk_sel, pk_n, pk_nt = -1; static u16 pk_order[400];   // selector de canciones del invitado
@@ -251,6 +269,7 @@ struct Dbg {
     s32 offset_ms; u32 song_hash; u32 thread_fb, n_stalls; char top[32];
     u32 n_phrases_sent, n_phrases_applied, n_mult_ev, n_rel_passes, mult100, captured, dbl, ext, raw_dbl, own_dbl;
     u32 pr_state, pr_a, pr_b, pr_loops, pr_ui, pr_last;   // modo práctica (base + 180)
+    u32 versus, own_score, peer_score, failed, ph_peer;    // base + 204
 } g_dbg = {0x21474244, 0x55424D52};   // "DBG!" "RMBU"
 
 static u32 now_ms(void) { return sceKernelGetSystemTimeLow() / 1000; }
@@ -401,16 +420,17 @@ static void reset_song_sync(void) {
     own_score = 0; score_written = 0; gain_rem = 0; drift_avg = 0; drift_cool = 120;
     peer_ms_seen = -1; peer_ms_t = now_ms(); peer_frozen = 0;
     mult_mismatch = 0; solo_trk = -1;
-    duel_id = 0; duel_wait = -1; duel_anim = -1; i_failed = 0; i_failed_logged = 0; dia_frames = -1;
+    duel_id = 0; duel_wait = -1; duel_anim = -1; i_failed = 0; i_failed_logged = 0; dia_frames = -1; dia_forget();
     pc_st = 0; pc_home = 0;
     my_ext_on = 0; dbl_on = 0; dbl_frames = 0; my_ext_start = 0; dbl_rem = 0;
     cx_reset();
     help_reset();
+    ko_seen = 0; star_n = 0; star_dia = 0; memset(star_tg, 0, sizeof(star_tg));
     end_ok = 0; night_done = 0; summary_on = 0; pk_stage = 0;
 }
 
 static void start_session(int r) {
-    role = r; phase = PH_LINK; peer_valid = 0; last_rx = now_ms();
+    role = r; phase = PH_LINK; peer_valid = 0; ver_bad = 0; night_vs = 0; last_rx = now_ms();
     session = r == ROLE_HOST ? (rnd32() | 1) : 0;
     start_rev = start_seen = pause_rev = pause_seen = cmd_rev = cmd_seen = req_rev = req_seen_rev = 0;
     host_mask = 0x0C; x_id = 0; x_state = XS_NONE; x_started = 0;
@@ -436,10 +456,11 @@ static void begin_load(void) {
     memcpy(load_folder, my_folder, FP_NAME); load_custom = my_fp > FP_NONE;
     reset_song_sync();
     my_mask = role == ROLE_HOST ? host_mask : (u8)(~host_mask & 0x0F);
+    g_versus = versus;
     apply_mode_flags();
     phase = PH_LOAD; load_stage = 0;
     g_block_input = 1;
-    logf("mp: cargar cancion %08x dif=%d mis pistas=%x", song_hash, difficulty, my_mask);
+    logf("mp: cargar cancion %08x dif=%d mis pistas=%x %s", song_hash, difficulty, my_mask, versus ? "VERSUS" : "COOP");
 }
 
 // ---- red ----
@@ -447,7 +468,7 @@ static u8 my_dead_mask(u32 g);
 static void send_packet(void) {
     static Pkt p;
     u32 g = game_ptr();
-    p.magic = MAGIC; p.ver = PLUGIN_VERSION; p.role = role; p.phase = phase; p.flags = pc_st || pc_home ? PF_CONTROLS : 0;
+    p.magic = MAGIC; p.ver = PLUGIN_VERSION; p.role = role; p.phase = phase; p.flags = (pc_st || pc_home ? PF_CONTROLS : 0) | (versus && !duel_mode && solo_trk >= 0 ? PF_SOLO : 0);
     p.session = session; p.tick = ++tx_tick;
     p.song_hash = song_hash; p.difficulty = difficulty; p.host_mask = host_mask; p.start_rev = start_rev;
     p.setup_open = phase == PH_SETUP;
@@ -467,7 +488,7 @@ static void send_packet(void) {
     p.cx_level = chaos_level; p.cx_id = cx.id; p.cx_type = cx.type; p.cx_target = cx.target;
     p.cx_arg = cx.arg; p.cx_custom = (u32)cx_custom; p.cx_custom_hi = (u32)(cx_custom >> 32); p.cx_start = cx.start; p.cx_dur = (u16)cx.dur; p.cx_hits = (u16)cx_hits;
     p.nofail = nofail; p.dead_mask = g ? my_dead_mask(g) : 0; p.turns = turns; p.pick_rev = pick_rev; p.pick_diff = pick_diff; p.pick_nack = pick_nack; p.pick_hash = pick_hash;
-    p.night_songs = (u16)night_songs;
+    p.night_songs = (u16)night_songs; p.versus = versus;
     p.st_hits = st_hits; p.st_notes = st_notes; p.st_phrases = st_phrases; p.st_cx_pts = st_cx_pts;
     p.st_cx_wins = (u8)st_cx_wins; p.st_booms = (u8)st_booms; p.st_cx_seen = (u8)st_cx_seen; p.st_final = (u8)end_ok; p.snow = (u8)snow_mult;
     p.ext_pct = g ? (u8)(RF(g + 0x694) * 100.0f + 0.5f) : 0; p.streak = g ? (u16)GAME_STREAK(g) : 0;
@@ -481,7 +502,9 @@ static void send_packet(void) {
 }
 
 static void handle_packet(Pkt *p, int len) {
-    if (len < PKT_HEAD || p->magic != MAGIC || p->ver != PLUGIN_VERSION) return;
+    if (len < 8 || p->magic != MAGIC) return;
+    if (p->ver != PLUGIN_VERSION) { if (p->role != role) ver_bad = 1; return; }
+    if (len < PKT_HEAD) return;
     if (p->role == role || p->role == ROLE_NONE) return;
     if (role == ROLE_CLIENT) {
         if (!session) { session = p->session; logf("mp: encontrado anfitrion %08x", session); }
@@ -501,7 +524,7 @@ static void handle_packet(Pkt *p, int len) {
             Event *e = &p->ev[i];
             if (e->slot == EV_MULT_UP || e->slot == EV_MULT_RESET) {
                 u32 g = game_ptr();
-                if (g) {
+                if (g && !versus) {
                     float m = e->slot == EV_MULT_UP ? (float)((int)GAME_MULT(g) + 1) : 1.0f;
                     GAME_MULT(g) = m > 5.0f ? 5.0f : m < 1.0f ? 1.0f : m;
                 }
@@ -517,7 +540,7 @@ static void handle_packet(Pkt *p, int len) {
             } else if (!(my_mask & (1 << e->track)) && e->track != duel_track()) {
                 if (e->slot == 0x24) n_phrases_applied++;
                 if (e->slot == 0x10) { echo_frames = 14; echo_trk = e->track; }
-                if (e->slot == 0x24) snow_phrase();
+                if (e->slot == 0x24) snow_phrase(0);
                 if (g_log_sync) logf("inj %x t%d %d %d", e->slot, e->track, e->a2, e->a3);
                 inject_event(e->slot, e->track, e->a2, e->a3, e->ms);
                 if (g_log_sync) logf("inj ok");
@@ -572,6 +595,7 @@ int mp_on_event(int which, int slot, int track, int a2, int a3, float ms) {
 void mp_after_event(int which, int slot, int track, float m0) {
     u32 g = game_ptr();
     if (phase != PH_PLAY || !g || which != 0 || track < 0 || track > 3 || !(my_mask & (1 << track))) return;
+    if (versus) return;                       // cada uno el suyo
     if (track == duel_track()) return;        // en el duelo el multiplicador del solo es de cada uno
     float m1 = GAME_MULT(g);
     if ((int)m1 > (int)m0) { push_event(EV_MULT_UP, track, 0, 0, 0); n_mult_ev++; }
@@ -1031,7 +1055,6 @@ static void draw_menu(void) {
         int w = ui_text_w(h) + 22;
         slant(240 - w / 2, 252, w, 18, 5, 0xE0000000, 0xE0101010);
         ui_textc(240, 253, 0xFFE0E0E0, h); }
-    ui_text(474 - ui_text_w("UNSTABLE"), 256, 0xFF3080FF, "UNSTABLE");
 }
 
 static void draw_link(void) {
@@ -1052,6 +1075,7 @@ static void draw_link(void) {
     }
     ui_circle(240, 124, 16, 0xFF101010);
     ui_icon(228, 112, 24, ICON_LINK, 0xFF30C8FF);
+    if (ver_bad) { ui_textc(240, 184, C_WARN, "Tu compañero tiene otra versión: actualizad los dos"); }
     rb_textc(240, 152, C_TEXT, st);
     if (g_net_state == NET_READY && g_net_peers == 0)
         ui_textc(240, 168, C_DIM, "Nadie más en la red de casa todavía");
@@ -1173,8 +1197,15 @@ static void draw_setup(void) {
         ui_icon(8 - e, 4, 22, ICON_NOTE, 0xFFFFFFFF);
         tt(34 - e, tty(0, 30, 3, 4), T_CHROME, 0xFFFFFFFF, ti, 3, 4);
         panel_bottom = 272; }
-    {   const char *h = "▲▼ Elegir  ◄►/× Cambiar";
-        ui_text(470 - ui_text_w(h), 5, 0xFFD0D0D0, h); }
+    {   // COOP / VERSUS: dos pestañas que se cambian con L y R (solo el anfitrión)
+        for (int v = 0; v < 2; v++) {
+            int on = versus == v, x = v ? 374 : 286, w = 80;
+            slant_edge(x, 3, w, 24, 7, on ? C_GOLD : 0xFF505050, on ? (v ? 0xFF3030E8 : 0xFF40A030) : 0xE0181818, on ? (v ? 0xFF080878 : 0xFF104808) : 0xE0080808);
+            ttc(x + w / 2, tty(3, 24, 1, 2), on ? T_WHITE : T_CHROME, on ? 0xFFFFFFFF : 0xFF707070, v ? "VERSUS" : "COOP", 1, 2);
+        }
+        if (host) { rb_text(273, 7, versus ? C_GOLD : 0xFF606060, "L"); rb_text(460, 7, versus ? 0xFF606060 : C_GOLD, "R"); }
+        const char *h = "◄►/× Cambiar";
+        if (!x_bar()) ui_text(470 - ui_text_w(h), 250, 0xFFD0D0D0, h); }
     // canción y dificultad
     ui_icon(14, 33, 16, ICON_DISC, C_GOLD);
     mini_snprintf(buf, sizeof(buf), "%s", diff_name[difficulty & 3]);
@@ -1242,15 +1273,18 @@ static void draw_setup(void) {
     else if (song_check() == SONG_CHECKING) info = "Comprobando la canción…";
     else if (cursor == SETUP_GO) info = "Pulsa × para empezar la canción";
     else if (cursor >= 4 && !host) info = "Lo elige el anfitrión";
+    else if (cursor == 4 && versus) info = duel_mode ? "Duelo: los dos tocáis cada solo y se comparan" : "Cada uno toca sus solos; el otro sigue con sus notas";
     else if (cursor == 7 && chaos_level == CHAOS_CUSTOM) info = host ? "× o □: elegir los efectos" : "Efectos elegidos por el anfitrión";
     else if (cursor == 7 && chaos_level) info = chaos_level == CHAOS_MAX ? "Descontrol: apagones, bombas, duelos…" :
                                                 chaos_level == CHAOS_CRAZY ? "Efectos cada 15-20 s: bombas, intercambios…" : "Un efecto cada 25-35 s";
     else if (cursor == 8) info = "Una canción elige el anfitrión, la siguiente el invitado";
+    else if (versus && game_mode == MODE_NORMAL && !nofail) { info = "Se puede caer · quien cae, pierde, y el otro sigue tocando"; ic = C_WARN; }
     else if (game_mode == MODE_NORMAL && !nofail) { info = "Las pistas pueden fallar · medio éxtasis las rescata"; ic = C_WARN; }
     else if (cursor == 6) info = "Sin fallo: ninguna pista puede caer";
     else if (game_mode == MODE_WARMUP) info = "Sin frases: tocáis todas vuestras notas";
     else if (game_mode == MODE_SURVIVAL) { info = "Se puede fallar · podéis ir a cualquier instrumento libre"; ic = C_WARN; }
-    else if (!host) info = "El anfitrión empieza la canción";
+    else if (versus) info = "VERSUS: cada uno con su combo, sus puntos y sus estrellas";
+    else info = "COOP: combo, puntos y estrellas entre los dos";
     if (x_bar()) { draw_xbar(); return; }
     if (info) ui_textc(240, 226, ic, info);
     // botón de empezar: hay que bajar hasta él (× en las demás filas solo cambia la opción)
@@ -1437,11 +1471,8 @@ static void draw_pause(void) {
 #define diamond ui_diamond
 
 // Estrellas de diamante (solo en experto, donde existen las doradas): con DIAMOND_PCT % de la puntuación de las doradas
-// (song+0x30C[5]) las 5 estrellas del HUD pasan a diamante DE GOLPE, con animación sorpresa.
-#define STAR_X0 376   // estrellas del HUD del juego (medidas en captura: centros 376 + 21·i, y 44,5, ~16 px)
-#define STAR_DX 21
-#define STAR_Y  45
-#define DIAMOND_PCT 120
+// (song+0x30C[5], puntos de los DOS) las 5 estrellas doradas del juego se vuelven de diamante. Solo en COOP.
+#define DIAMOND_PCT 105
 // reflejo irisado (cian → rosa → lavanda → menta) que va cambiando: t en 0..399
 static u32 irid_col(int t) {
     static const u8 c[4][3] = {{140, 230, 250}, {250, 170, 220}, {190, 170, 250}, {160, 245, 200}};   // RGB
@@ -1521,7 +1552,7 @@ static void cx_host_tick(u32 g) {
     s32 t = (s32)GAME_TIME_MS(g);
     if (cx_next_at < 0) { cx_next_at = t + (chaos_level == CHAOS_MAX ? 8000 : chaos_crazy() ? 12000 : 22000); return; }
     if (cx.type && t < cx.start + cx.dur + 1500) return;          // anunciado o en curso
-    if (t < cx_next_at || (GAME_FLAGS(g) & 0x90)) return;          // ni durante un solo ni en el final
+    if (t < cx_next_at || (GAME_FLAGS(g) & 0x90) || (peer_valid && (peer.flags & PF_SOLO))) return;   // ni durante un solo ni en el final
     int crazy = chaos_crazy(), maxl = chaos_level == CHAOS_MAX;
     const u8 *pool = crazy ? pool_crazy : pool_soft;
     int n = crazy ? (int)sizeof(pool_crazy) : (int)sizeof(pool_soft);
@@ -1531,6 +1562,11 @@ static void cx_host_tick(u32 g) {
     else for (int i = 0; i < n; i++) {
         int w = maxl && cx_wmax[pool[i]] ? cx_wmax[pool[i]] : 1;
         while (w-- && nb < 192) bag[nb++] = pool[i];
+    }
+    if (versus) {                                              // VERSUS: nada de rachas comunes, ni intercambios si se puede caer
+        int k = 0;
+        for (int i = 0; i < nb; i++) if (bag[i] != CX_SHARE && !(bag[i] == CX_SWAP && can_fail())) bag[k++] = bag[i];
+        nb = k;
     }
     if (!nb) { cx_next_at = t + 10000; return; }              // personalizado sin efectos
     int type, tries = 0;
@@ -1675,7 +1711,7 @@ static void cx_tick(u32 g) {
         }
         if (cx_on(g, CX_SNOW)) {
             if (GAME_MULT(g) < 5.0f) snow_mult = 5;
-            else if (role == ROLE_CLIENT && peer_valid && peer.snow >= 5 && peer.snow <= 8) snow_mult = peer.snow;
+            else if (!versus && role == ROLE_CLIENT && peer_valid && peer.snow >= 5 && peer.snow <= 8) snow_mult = peer.snow;
         }
         g_mirror = (cx_on(g, CX_MIRROR) || cx_on(g, CX_APOC)) && cx_targets_me();
         {   // cámara (ritmo cardíaco / autopista loca / invertido): giro y zoom de la proyección del juego
@@ -1761,16 +1797,16 @@ static void cx_on_note(int hit) {
     }
 }
 // bola de nieve (anfitrión): una frase de cualquiera de los dos con el multiplicador ya a x5 lo sube uno más (máx. x8)
-static void snow_phrase(void) {
+static void snow_phrase(int mine) {      // en VERSUS, cada uno la suya y solo con sus frases
     u32 g = game_ptr();
-    if (role == ROLE_HOST && cx_on(g, CX_SNOW) && GAME_MULT(g) >= 5.0f && snow_mult < 8) {
+    if ((versus ? mine : role == ROLE_HOST) && cx_on(g, CX_SNOW) && GAME_MULT(g) >= 5.0f && snow_mult < 8) {
         snow_mult++;
         logf("caos: bola de nieve x%d", snow_mult);
     }
 }
 // frase completada en una pista mía: si tengo la bomba, se la paso al compañero
 static void cx_on_phrase(void) {
-    snow_phrase();
+    snow_phrase(1);
     if (cx_on(game_ptr(), CX_RELAY) && bomb_holder == role) {
         bomb_holder = 3 - role;
         push_event(EV_BOMB, 0, bomb_holder, cx.id, 0);
@@ -2363,16 +2399,212 @@ static float hn_alpha(int upto) {           // producto de los alfas de HN_ALL..
     return a;
 }
 static u32 amul(u32 c, u32 A) { return ((((c >> 24) * A) / 255) << 24) | (c & 0xFFFFFF); }
-// Alfa (0..255) y desplazamiento de la fila de estrellas del juego respecto a su sitio en reposo; 0 = no visible.
-static u32 hud_stars_place(int *ox, int *oy) {
-    if (!top_is("HUD") || !hud_nodes()) return 0;
-    float x = 0, y = 0;
-    static const u8 chain[4] = {HN_SAS, HN_UI2, HN_SG, HN_GOLD};
-    for (int i = 0; i < 4; i++) { x += RF(hn[chain[i]] + 0x70); y += RF(hn[chain[i]] + 0x74); }
-    x -= 376.0f; y -= 44.0f;
-    if (!(x > -600.0f && x < 600.0f && y > -400.0f && y < 400.0f)) return 0;
-    *ox = (int)(x + (x < 0 ? -0.5f : 0.5f)); *oy = (int)(y + (y < 0 ? -0.5f : 0.5f));
-    return (u32)(hn_alpha(HN_GOLD) * 255.0f);
+// ---- estrellas de diamante NATIVAS (2026-12-23) ----
+// La estrella dorada del HUD es un carácter (U+0442) de la fuente de iconos del juego: nodos goldStar_1..5 (texto, vt 0x08B351E8)
+// con la fuente en +0x180. Fuente: {vt, 1, tabla de caracteres…}; tabla: +3 = nº de páginas, +0xC índice (u16 por código & 63),
+// +0x8C punteros a textura+4 (uno por página) y detrás los caracteres (16 bytes: código, u, v, … +0xC ancho, +0xD alto).
+// Textura: +4 ancho, +6 alto, +0xC CLUT8, +0x18 píxeles, +0x1C paleta. OJO: el juego NO recarga la paleta si los píxeles
+// son los mismos que los últimos usados. Por eso hay una textura propia de 128x32 con la estrella del juego 5 veces, cada una
+// con sus 50 colores, y a cada nodo una fuente gemela que apunta a su copia. La dibuja, la mueve y la desvanece el juego.
+static u32 dia_node[5], dia_font0[5];                    // nodos y su fuente de verdad
+#define DIA_NC 50
+#define DIA_TAB 0x270
+static u32 dia_font[10][16] __attribute__((aligned(16))), dia_gly[10][DIA_TAB / 4] __attribute__((aligned(16))), dia_tex[20] __attribute__((aligned(16)));
+static u32 dia_pal[256] __attribute__((aligned(64))), dia_src[DIA_NC];
+static u8 dia_pix[128 * 32] __attribute__((aligned(64))); static int dia_w, dia_h;
+static u32 dia_gold[256] __attribute__((aligned(64)));      // la misma textura con los colores dorados del juego (resumen)
+static float dia_xy[5][3];                               // posición y tamaño de reposo
+static int dia_popped;
+static void dia_palette(int i, int ph) {
+    static const short rl[6] = {0, 70, 130, 190, 235, 256};      // brillo del oro → tonos del disco de platino del juego
+    static const u8 rc[6][3] = {{18, 26, 48}, {44, 62, 104}, {128, 160, 212}, {206, 224, 248}, {255, 255, 255}, {255, 255, 255}};
+    for (int n = 0; n < dia_nc; n++) {
+        u32 c = dia_src[n]; int L = (int)(((c & 0xFF) * 77 + ((c >> 8) & 0xFF) * 150 + ((c >> 16) & 0xFF) * 29) >> 8), k = 0;
+        while (k < 4 && L >= rl[k + 1]) k++;
+        int d = L > 150 ? L - 150 : 150 - L, m = d < 110 ? 45 * (110 - d) / 110 : 0;    // reflejo irisado en los tonos medios
+        u32 ir = irid_col(L * 2 + ph), o = c & 0xFF000000;
+        for (int q = 0; q < 3; q++) {
+            int v = rc[k][q] + (rc[k + 1][q] - rc[k][q]) * (L - rl[k]) / (rl[k + 1] - rl[k]);
+            v = (v * (100 - m) + (int)((ir >> (8 * q)) & 0xFF) * m) / 100;
+            o |= (u32)v << (8 * q);
+        }
+        dia_pal[1 + i * DIA_NC + n] = o;
+    }
+    sceKernelDcacheWritebackRange(dia_pal, sizeof(dia_pal));
+}
+static int dia_near(u32 c, int tol) {                    // color ya apuntado que se le parece (o -1)
+    int best = -1, bd = tol;
+    for (int n = 0; n < dia_nc; n++) {
+        int d = 0;
+        for (int q = 0; q < 32; q += 8) { int e = (int)((c >> q) & 0xFF) - (int)((dia_src[n] >> q) & 0xFF); d += e < 0 ? -e : e; }
+        if (d <= bd) { bd = d; best = n; }
+    }
+    return best;
+}
+// Monta la textura con la estrella dorada del juego (carácter g de la textura t) cinco veces.
+static int dia_build(u32 t, const u8 *g) {
+    const u8 *px = (const u8 *)R32(t + 0x18); const u32 *pal = (const u32 *)R32(t + 0x1C);
+    int u = *(const u16 *)(g + 2), v = *(const u16 *)(g + 4), w = g[0xC], h = g[0xD];
+    if (w < 8 || w > 22 || h < 8 || h > 28 || u < 1 || v < 1 || u + w > 126 || v + h > 126) return 0;
+    dia_w = w; dia_h = h;
+    #define DIA_AT(x, y) px[((y) >> 3) * 1024 + ((x) >> 4) * 128 + ((y) & 7) * 16 + ((x) & 15)]
+    for (int tol = 0; ; tol += 6) {                      // junta colores casi iguales hasta que quepan
+        int ok = 1; dia_nc = 0;
+        for (int y = -1; ok && y <= h; y++) for (int x = -1; x <= w; x++) {
+            u32 c = pal[DIA_AT(u + x, v + y)];
+            if (!(c >> 24) || dia_near(c, tol) >= 0) continue;
+            if (dia_nc == DIA_NC) { ok = 0; break; }
+            dia_src[dia_nc++] = c;
+        }
+        if (ok) break;
+        if (tol > 200) { dia_nc = 0; return 0; }
+    }
+    memset(dia_pix, 0, sizeof(dia_pix)); memset(dia_pal, 0, sizeof(dia_pal)); memset(dia_gold, 0, sizeof(dia_gold));
+    for (int i = 0; i < 5; i++) for (int n = 0; n < dia_nc; n++) dia_gold[1 + i * DIA_NC + n] = dia_src[n];
+    sceKernelDcacheWritebackRange(dia_gold, sizeof(dia_gold));
+    for (int y = -1; y <= h; y++) for (int x = -1; x <= w; x++) {
+        u32 c = pal[DIA_AT(u + x, v + y)]; int n = (c >> 24) ? dia_near(c, 1020) : -1;
+        if (n >= 0) for (int i = 0; i < 5; i++) {
+            int X = 1 + i * 25 + x, Y = 1 + y;
+            dia_pix[(Y >> 3) * 1024 + (X >> 4) * 128 + (Y & 7) * 16 + (X & 15)] = (u8)(1 + i * DIA_NC + n);
+        }
+    }
+    sceKernelDcacheWritebackRange(dia_pix, sizeof(dia_pix));
+    for (int k = 0; k < 20; k++) dia_tex[k] = R32(t + 4 * k);
+    dia_tex[1] = dia_tex[2] = 128 | (32 << 16); dia_tex[0x18 >> 2] = (u32)dia_pix; dia_tex[0x1C >> 2] = (u32)dia_pal;
+    ((u8 *)dia_tex)[0x22] = 5;                           // alto 2^5
+    return 1;
+}
+static u8 *dia_glyph(u32 tab) {                          // carácter U+0442 de una tabla (0 si no está)
+    u32 o = 0x8C + R8(tab + 3) * 4 + (u32)R16(tab + 0xC + (0x442 & 63) * 2) * 16;
+    for (int k = 0; k < 6 && o + 16 <= DIA_TAB; k++, o += 16) if (R16(tab + o) == 0x442) return (u8 *)(tab + o);
+    return 0;
+}
+static int dia_ok(int i) {                               // ¿sigue siendo la misma estrella?
+    char nm[12]; mini_snprintf(nm, sizeof(nm), "goldStar_%d", i + 1);
+    return valid_ptr(dia_node[i]) && R32(dia_node[i]) == 0x08B351E8 && streq((const char *)(dia_node[i] + 0x10), nm);
+}
+static void dia_place(int i, float s) {                  // tamaño s alrededor del centro de la estrella
+    u32 n = dia_node[i];
+    RF(n + 0x80) = RF(n + 0x84) = dia_xy[i][2] * s;
+    RF(n + 0x70) = dia_xy[i][0] + 9.0f * (1.0f - s); RF(n + 0x74) = dia_xy[i][1] + 12.5f * (1.0f - s);
+    R32(n + 0x64) |= 0x10;                               // que el juego recalcule su matriz
+}
+static void dia_restore(void) {
+    for (int i = 0; i < 5; i++) {
+        if (dia_font0[i] && dia_ok(i) && R32(dia_node[i] + 0x180) == (u32)dia_font[i]) { R32(dia_node[i] + 0x180) = dia_font0[i]; dia_place(i, 1.0f); }
+        dia_node[i] = dia_font0[i] = 0;
+    }
+    dia_popped = 0;
+}
+static void dia_forget(void) { for (int i = 0; i < 5; i++) dia_node[i] = dia_font0[i] = 0; dia_popped = 0; }   // canción nueva, HUD nuevo
+static u32 dia_find(u32 fo, u32 *tab) {                  // textura de una fuente del juego (0 si algo no cuadra) y su tabla
+    *tab = valid_ptr(fo) && R32(fo) == 0x08B35280 ? R32(fo + 8) : 0;
+    u32 t = valid_ptr(*tab) && R8(*tab + 3) == 1 && valid_ptr(R32(*tab + 0x8C)) ? R32(*tab + 0x8C) - 4 : 0;
+    if (!t || R32(t + 4) != 0x00800080 || R32(t + 0xC) != 0x01080500 || !valid_ptr(R32(t + 0x18)) || !valid_ptr(R32(t + 0x1C))) return 0;
+    return dia_glyph(*tab) ? t : 0;
+}
+static void dia_clone(int j, u32 fo, u32 tab) {         // fuente gemela j (0-4 marcador, 5-9 lista) con la estrella j % 5 de nuestra textura
+    for (int k = 0; k < 16; k++) dia_font[j][k] = R32(fo + 4 * k);
+    for (int k = 0; k < DIA_TAB / 4; k++) dia_gly[j][k] = R32(tab + 4 * k);
+    dia_font[j][2] = (u32)dia_gly[j]; dia_font[j][0x24 >> 2] = (u32)dia_tex; dia_gly[j][0x8C >> 2] = (u32)dia_tex + 4;
+    u8 *gl = dia_glyph((u32)dia_gly[j]); *(u16 *)(gl + 2) = (u16)(1 + (j % 5) * 25); *(u16 *)(gl + 4) = 1;
+}
+static int dia_prepare(void) {                           // monta la textura al empezar la canción (el resumen también la usa)
+    u32 m = ui_menu_ptr("HUD"), n = m ? ui_node_find(m, "goldStar_1") : 0, tab;
+    if (!valid_ptr(n) || R32(n) != 0x08B351E8) return 0;
+    u32 t = dia_find(R32(n + 0x180), &tab);
+    return t && dia_build(t, dia_glyph(tab));
+}
+static void dia_shine(int f) { dia_palette(f % 5, f + (f % 5) * 80); }     // el reflejo gira despacio: una vuelta en ~7 s
+static void dia_coin(int cx, int cy, int sz, int i, int dia) {             // la misma estrella del marcador, en nuestras pantallas
+    ui_game_tex(cx - sz / 2, cy - sz / 2, sz, sz, i * 25, 0, i * 25 + dia_w + 2, dia_h + 2, (u32)dia_pix, (u32)(dia ? dia_pal : dia_gold), 7, 5, 8, 1, 0xFFFFFFFF);
+}
+static void dia_native(int f) {
+    u32 m = ui_menu_ptr("HUD");
+    if (!m) return;
+    for (int i = 0; i < 5; i++) {
+        if (dia_font0[i] && dia_ok(i)) continue;
+        if (f % 30) return;                              // no están (o el HUD es otro): se vuelve a mirar cada medio segundo
+        char nm[12]; mini_snprintf(nm, sizeof(nm), "goldStar_%d", i + 1);
+        dia_font0[i] = 0; dia_node[i] = ui_node_find(m, nm);
+        if (!dia_ok(i)) return;
+        u32 n = dia_node[i], fo = R32(n + 0x180), tab, t = dia_find(fo, &tab);
+        if (!t || (!dia_nc && !dia_build(t, dia_glyph(tab)))) return;
+        dia_clone(i, fo, tab);
+        dia_xy[i][0] = RF(n + 0x70); dia_xy[i][1] = RF(n + 0x74); dia_xy[i][2] = RF(n + 0x80);
+        dia_font0[i] = fo;
+        dia_palette(i, i * 80);
+    }
+    // cada una salta y cambia en lo alto del salto, casi a la vez (4 fotogramas entre una y otra)
+    for (int i = 0; i < 5; i++) {
+        int k = f - i * 4;
+        if (k >= 0) R32(dia_node[i] + 0x180) = (u32)dia_font[i];
+        if (dia_popped & (1 << i)) continue;
+        if (k >= 22) { dia_place(i, 1.0f); dia_popped |= 1 << i; }
+        else if (k >= 0) dia_place(i, k < 6 ? 1.0f + 0.12f * k : 1.0f + 0.72f * (1.0f - ease_out((float)(k - 6) / 16.0f)));
+    }
+    dia_shine(f);
+}
+// ---- lista de canciones: las que tienen diamante en COOP enseñan de diamante las 5 doradas de su récord ----
+// El juego no sabe nada del diamante: se apunta aquí (diamantes.bin: marca, cuántas y sus hashes).
+// Canción señalada en la lista = primer valor de *(0x08B5B38C). Nodos: QuickPlaySelect > … stats > stars > Star1_Gold..Star5_Gold (gold_stars no se usa).
+#define DPATH PLUGIN_DIR "diamantes.bin"
+#define DMAGIC 0x31414944
+#define DMAX 512
+static u32 dia_rec[2 + DMAX]; static int dia_rec_ok;
+static void dia_rec_load(void) {
+    if (dia_rec_ok) return;
+    dia_rec_ok = 1;
+    int fd = sceIoOpen(DPATH, PSP_O_RDONLY, 0), n = 0;
+    if (fd >= 0) { n = sceIoRead(fd, dia_rec, sizeof(dia_rec)); sceIoClose(fd); }
+    if (n < 8 || dia_rec[0] != DMAGIC || dia_rec[1] > DMAX || n < (int)(8 + dia_rec[1] * 4)) { dia_rec[0] = DMAGIC; dia_rec[1] = 0; }
+    logf("mp: %d canciones con diamante", (int)dia_rec[1]);
+}
+static int dia_has(u32 h) {
+    dia_rec_load();
+    for (u32 i = 0; i < dia_rec[1]; i++) if (dia_rec[2 + i] == h) return 1;
+    return 0;
+}
+static void dia_save(u32 h) {
+    if (!h || dia_has(h) || dia_rec[1] >= DMAX) return;
+    dia_rec[2 + dia_rec[1]++] = h;
+    int n = 8 + (int)dia_rec[1] * 4, fd = sceIoOpen(DPATH, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777), w = -1;
+    if (fd >= 0) { w = sceIoWrite(fd, dia_rec, n); sceIoClose(fd); }
+    logf("mp: diamante apuntado en %08x (%s)", h, w == n ? "guardado" : "NO se pudo guardar");
+}
+static u32 li_node[5]; static int li_on;
+static int li_ok(int i) {
+    char nm[12]; mini_snprintf(nm, sizeof(nm), "Star%d_Gold", i + 1);
+    return valid_ptr(li_node[i]) && R32(li_node[i]) == 0x08B351E8 && streq((const char *)(li_node[i] + 0x10), nm);
+}
+static void dia_list_tick(void) {
+    static u32 li_font0[5]; static int f;
+    if (!top_is("QuickPlaySelect")) return;
+    u32 p = R32(0x08B5B38C), h = valid_ptr(p) ? R32(p) : 0;
+    int want = h && role != ROLE_NONE && peer_valid && dia_has(h);          // solo conectados: el diamante es de COOP
+    if (!want) {
+        if (li_on) for (int i = 0; i < 5; i++) if (li_ok(i) && R32(li_node[i] + 0x180) == (u32)dia_font[5 + i]) R32(li_node[i] + 0x180) = li_font0[i];
+        li_on = 0;
+        return;
+    }
+    for (int i = 0; i < 5; i++) {
+        if (!li_ok(i)) {
+            if (frame % 15) return;
+            char nm[12]; mini_snprintf(nm, sizeof(nm), "Star%d_Gold", i + 1);
+            u32 m = ui_menu_ptr("QuickPlaySelect"), gs = m ? ui_node_find(m, "stats") : 0;
+            li_node[i] = gs ? ui_node_find(gs, nm) : 0;
+            if (!li_ok(i)) return;
+        }
+        u32 n = li_node[i], fo = R32(n + 0x180), tab;
+        if (fo == (u32)dia_font[5 + i]) continue;
+        u32 t = dia_find(fo, &tab);
+        if (!t || (!dia_nc && !dia_build(t, dia_glyph(tab)))) return;
+        dia_clone(5 + i, fo, tab); li_font0[i] = fo;
+        dia_palette(i, f + i * 80);
+        R32(n + 0x180) = (u32)dia_font[5 + i];
+    }
+    li_on = 1; dia_shine(f++);
 }
 static u32 hud_alpha(void) {               // alfa del HUD entero (para la etiqueta del compañero)
     if (!top_is("HUD") || !hud_nodes()) return 0;
@@ -2481,7 +2713,7 @@ static void revive_track(u32 g, int t) {
     call16((void *)FN_REVIVE, (void *)g, t, 1, 0, 0, 0, 0, 0, 0);
 }
 static void sync_dead(u32 g) {
-    if (!can_fail() || !peer_valid || peer.start_rev != start_rev) return;
+    if (versus || !can_fail() || !peer_valid || peer.start_rev != start_rev) return;
     for (int t = 0; t < 4; t++) {
         if (revive_grace[t]) revive_grace[t]--;
         if (my_mask & (1 << t)) continue;
@@ -2497,6 +2729,23 @@ static void sync_dead(u32 g) {
             revive_track(g, t); dead_here &= ~(1 << t);          // su dueño la ha rescatado: aquí también
             logf("mp: el companero ha rescatado su pista %d", t);
         }
+    }
+}
+
+// VERSUS con caídas: las pistas del compañero no me afectan. El medidor de banda del juego suma las 4 energías, así que a las
+// suyas les pongo la media de las mías (nunca 0: no deben morir aquí). Si caen todas las mías, el medidor se vacía y fallo yo.
+static void versus_fail_tick(u32 g) {
+    float sum = 0; int n = 0, dead = 0;
+    for (int t = 0; t < 4; t++) if (my_mask & (1 << t)) {
+        float e = TRK_ENERGY(g, t); if (e > 0) sum += e;
+        n++; dead += trk_dead(g, t);
+    }
+    if (!n) return;
+    float m = sum / (float)n; if (m < 0.02f) m = 0.02f;
+    for (int t = 0; t < 4; t++) if (!(my_mask & (1 << t))) TRK_ENERGY(g, t) = m;
+    if (dead && !i_failed && (frame % 20) == 0) {
+        if (dead == n) { RF(g + 0x69C) = 1.0e9f; if ((int)R32(g + 0x690) < 3) R32(g + 0x690) = 3; }
+        game_fail_check();
     }
 }
 
@@ -2541,6 +2790,7 @@ static void help_tick(u32 g, u32 held, u32 pressed) {
     if (phase != PH_PLAY || !g) { panel_t = 0; panel_rel = 0; g_combo_ok = 0; return; }
     if (pressed & PSP_CTRL_SELECT) panel_t = panel_t ? 0 : PANEL_LEN;
     else if (panel_t > 0) panel_t--;
+    if (versus) { panel_rel = 0; return; }                        // VERSUS: solo el marcador; la cruceta sigue siendo del juego
     if (panel_rel && !(held & ACT_BTNS)) panel_rel = 0;
     u32 act = panel_t ? pressed & ACT_BTNS : 0;
     if (act) { panel_t = 0; panel_rel = 1; }
@@ -2614,7 +2864,7 @@ static void help_tick(u32 g, u32 held, u32 pressed) {
 }
 static void help_on_event(int slot, int track, int a2, int a3) {
     u32 g = game_ptr();
-    if (!g) return;
+    if (!g || versus) return;
     if (slot == EV_SWAP_REQ) {                                    // track = su pista, a2 = la mía
         if (swap_out_a >= 0) {
             if (role == ROLE_HOST) return;                        // los dos a la vez: gana la propuesta del anfitrión
@@ -2701,14 +2951,19 @@ static void draw_help(u32 g) {
     if (A) {
         int hx = psd < 0 ? 480 - 4 : 4;                           // borde de la esquina libre
         int held = panel_t > 0;
-        const char *lab = "SELECT · ayuda";
+        char vl[40]; const char *lab = "SELECT · ayuda";
+        if (versus) {                                             // VERSUS: cuánto le saco (o me saca) siempre a la vista
+            int up = own_score >= peer.score; char d[16];
+            fmt_pts(d, sizeof(d), up ? own_score - peer.score : peer.score - own_score);
+            mini_snprintf(vl, sizeof(vl), "%s %s", up ? "▲ +" : "▼ -", d); lab = vl;
+        }
         int lw = ui_text_w(lab) + 12, lx = psd < 0 ? hx - lw : hx;
         ui_rect(lx, 250, lw, 18, amul(held ? 0xE0302018 : 0x80000000, A));
-        ui_text(lx + 6, 251, amul(held ? C_GOLD : 0xB0FFFFFF, A), lab);
+        ui_text(lx + 6, 251, amul(versus ? (own_score >= peer.score ? C_OK : 0xFF5060FF) : held ? C_GOLD : 0xB0FFFFFF, A), lab);
         if (held) {
             // mini-marcador: puntos, % de acierto y racha de cada uno
             {
-                int w = 176, h = 40, x = psd < 0 ? hx - w : hx, y = 104;
+                int w = 176, h = 40, x = psd < 0 ? hx - w : hx, y = versus ? 206 : 104;
                 ui_rect(x - 1, y - 1, w + 2, h + 2, amul(0xFF808080, A));
                 ui_grad(x, y, w, h, amul(0xF0281C14, A), amul(0xF0100808, A));
                 for (int r = 0; r < 2; r++) {
@@ -2727,6 +2982,7 @@ static void draw_help(u32 g) {
                     ui_text(x + w - 4 - ui_text_w(b), yy, amul(0xFFFFFFFF, A), b);
                 }
             }
+            if (versus) return;                                   // sin acciones
             // acciones
             float e = RF(g + 0x694);
             int pct = (int)((e < 0.5f ? e : 0.5f) * 100.0f + 0.5f), mine = (int)(e * 100.0f + 0.5f);
@@ -2910,34 +3166,11 @@ static void draw_play_hud(u32 g) {
         // caja del multiplicador del juego (abajo, a la derecha del icono) en rojo con x20
         draw_mult_tab("20", 0x2828FF);                               // rojo
     }
-    // estrellas de diamante: las 5 de golpe
-    if (diamonds_reached(GAME_SCORE(g))) {
+    // estrellas de diamante: son las doradas del propio juego con otra paleta (aquí no se dibuja nada)
+    if (!versus && diamonds_reached(GAME_SCORE(g))) {
         if (dia_frames < 0) { dia_frames = 0; set_toast("¡¡ESTRELLAS DE DIAMANTE!!"); logf("mp: estrellas de diamante (%u)", GAME_SCORE(g)); }
-        int f = dia_frames++;
-        // pegadas a la fila de estrellas del juego: se deslizan y se desvanecen con ella, y no se dibujan si hay un
-        // menú encima del HUD
-        int ox = 0, oy = 0;
-        u32 A = hud_stars_place(&ox, &oy);
-        if (A && f < 30) {                                                  // onda que se expande desde el centro
-            int sz = 20 + f * 6; u32 a = (u32)(0xF0 - f * 8) << 24;
-            ui_icon(STAR_X0 + 2 * STAR_DX - sz / 2 + ox, STAR_Y - sz / 2 + oy, sz, ICON_RIM, amul(a | 0xFFF0C0, A));
-        }
-        for (int i = 0; A && i < 5; i++) {
-            int sc = f < 8 ? f * 150 / 8 : f < 16 ? 150 - (f - 8) * 50 / 8 : 100;   // crece de golpe y se asienta
-            int sz = 18 * sc / 100;
-            if (sz < 2) continue;
-            int x = STAR_X0 + i * STAR_DX - sz / 2 + ox, y = STAR_Y - sz / 2 + oy;
-            // moneda plana como las del juego: disco y aro de plata con poco contraste, estrella en relieve suave
-            u32 ir = irid_col(f * 3 + i * 80);
-            u32 lt = 0xFF000000 | ((((ir & 0xFEFEFE) >> 1) + ((0xFFFFFF & 0xFEFEFE) >> 1)));   // luz: blanco + irisado
-            ui_icon(x, y, sz, ICON_COIN, amul(0xFFA89A8C, A));               // moneda plateada
-            ui_icon(x, y, sz, ICON_RIM, amul(0xFF7A6C60, A));                // aro de plata algo más oscuro
-            ui_icon(x, y, sz, ICON_STAR_L, amul(lt, A));                     // caras de luz
-            ui_icon(x, y, sz, ICON_STAR_D, amul(ir, A));                     // caras de sombra: reflejo irisado que cambia
-            int sweep = (f / 2) % 90 - i * 3;                               // brillo que recorre las 5 de vez en cuando
-            if (f < 16 || (sweep >= 0 && sweep < 6)) ui_icon(x, y, sz, ICON_GLINT, amul(0xC0FFFFFF, A));
-        }
-    } else dia_frames = -1;
+        dia_native(dia_frames++);
+    } else { if (dia_frames >= 0) dia_restore(); dia_frames = -1; }
     draw_peer_tag(g);
     draw_help(g);
 }
@@ -2948,31 +3181,59 @@ static int acc_pct(u32 hits, u32 notes) { if (!notes) return 0; u32 p = hits * 1
 
 static void night_line(char *b, int n) {
     if (!night_songs) { b[0] = 0; return; }
-    mini_snprintf(b, n, "NOCHE · %d canción%s · MVP: TÚ %d - %d %s", night_songs, night_songs == 1 ? "" : "es",
+    if (!night_vs) {                                              // solo COOP: lo que lleváis entre los dos
+        char t[16]; fmt_pts(t, sizeof(t), night_pts[0] + night_pts[1]);
+        mini_snprintf(b, n, "NOCHE · %d %s · %s puntos", night_songs, night_songs == 1 ? "canción" : "canciones", t);
+        return;
+    }
+    mini_snprintf(b, n, "NOCHE · %d %s · VERSUS: TÚ %d - %d %s", night_songs, night_songs == 1 ? "canción" : "canciones",
                   night_mvp[0], night_mvp[1], role == ROLE_HOST ? "INVITADO" : "ANFITRIÓN");
 }
 
 static int song_winner(void) {   // 0 = yo, 1 = compañero, -1 = empate
     u32 a = own_score, b = peer.score;
+    if (versus && i_failed != (peer.failed != 0)) return i_failed ? 1 : 0;   // quien cae, pierde
     if (a != b) return a > b ? 0 : 1;
     int pa = acc_pct(st_hits, st_notes), pb = acc_pct(peer.st_hits, peer.st_notes);
     return pa > pb ? 0 : pb > pa ? 1 : -1;
 }
+
+// VERSUS: yo he acabado (he caído) y el compañero sigue tocando: no se puede salir del resumen hasta que termine
+static int peer_still(void) { return versus && peer_valid && peer.start_rev == start_rev && peer.phase >= PH_HOLD && peer.phase <= PH_PAUSE; }
+
+// VERSUS: final animado (telón, quién gana y por qué) cuando ya se sabe el resultado; luego el telón se abre sobre el resumen
+#define FIN_SKIP 60                                 // desde aquí se puede saltar con un botón
+#define FIN_HOLD 220                                // empieza a abrirse el telón
+#define FIN_END  (FIN_HOLD + 24)
+static int fin_ready(void) { return versus && peer_valid && end_ok && peer.st_final && peer.start_rev == start_rev && !peer_still(); }
 
 static void end_tick(u32 pressed) {
     if (!night_done && end_ok && peer_valid && peer.st_final && peer.start_rev == start_rev) {
         night_done = 1; night_songs++;
         night_pts[0] += own_score; night_pts[1] += peer.score;
         int w = song_winner();
-        if (w >= 0) night_mvp[w]++;
+        if (versus) { night_vs++; if (w >= 0) night_mvp[w]++; }
         logf("mp: noche %d canciones, mvp %d-%d (yo %u, companero %u)", night_songs, night_mvp[0], night_mvp[1], own_score, peer.score);
     }
-    if (summary_on && peer_valid && sum_f > 45 && (pressed & SUM_BTNS)) { summary_on = 0; sum_rel = 1; }
+    if (summary_on && fin_ready() && fin_f < FIN_END) {          // el final manda: un botón lo adelanta, no cierra el resumen
+        if (fin_f >= FIN_SKIP && fin_f < FIN_HOLD && (pressed & SUM_BTNS)) fin_f = FIN_HOLD;
+        return;
+    }
+    if (summary_on && peer_valid && !peer_still() && sum_f > 45 && (pressed & SUM_BTNS)) { summary_on = 0; sum_rel = 1; }
 }
 
 // ---- estadísticas ampliadas: muestreo durante la canción ----
 static void st_tick(u32 g) {
     if (!g) return;
+    {   // estrellas del equipo (los umbrales se pierden al acabar la canción)
+        u32 so = song_ptr();
+        if (so && !star_tg[4]) {
+            for (int i = 0; i < 6; i++) star_tg[i] = R32(so + SONG_STARS + 4 * i);
+            if (R32(so + 0x2F4) != 3 || star_tg[5] > 100000000) star_tg[5] = 0;      // doradas: solo en experto
+        }
+        if (dia_frames >= 0) star_dia = 1;
+        if (!versus && star_tg[5] && !dia_nc && frame % 30 == 0) dia_prepare();      // la estrella del juego, lista para el resumen
+    }
     int pv = peer_valid && peer.start_rev == start_rev;
     u32 sk = GAME_STREAK(g);
     if (sk > st_best[0] && sk < 100000) st_best[0] = sk;
@@ -2984,6 +3245,7 @@ static void st_tick(u32 g) {
     s32 t = (s32)GAME_TIME_MS(g);
     if (t <= 0) return;
     gr_end_ms = t;
+    { int sm = pa_ok ? pa_song_samples() : 0; sum_secs = sm > 0 ? sm / 44100 : t / 1000; }
     // muestra i = puntos al llegar a (i+1)·gr_step ms; si se llena, junto de dos en dos y doblo el paso
     while (t >= (gr_n + 1) * gr_step) {
         if (gr_n == GR_MAX) {
@@ -3035,8 +3297,111 @@ static int fmt_pts(char *b, int n, u32 v) {         // 123456 → «123.456»
 #define SUM_GX1 458
 #define SUM_GY0 130
 #define SUM_GY1 172
+static void draw_summary_coop(void);
+static float ease_out(float t) { if (t <= 0) return 0; if (t >= 1) return 1; t = 1 - t; return 1 - t * t * t; }
+static float ease_back(float t) { if (t <= 0) return 0; if (t >= 1) return 1; t -= 1; return 1 + 2.7f * t * t * t + 1.7f * t * t; }   // se pasa un poco y vuelve
+// Sin destellos (fotosensibilidad): la fuerza la ponen el movimiento, el rebote y la onda.
+static void draw_finale(int f) {
+    int win = song_winner(), host = role == ROLE_HOST, me = win == 0;
+    const char *pn = host ? "P2" : "P1";
+    int surv = i_failed != (peer.failed != 0), out = f - FIN_HOLD;
+    char b[96], n1[16];
+    // ---- telón: dos paneles inclinados que se cierran y al final se abren ----
+    int d = out >= 0 ? (int)(330.0f * ((float)out / 24.0f) * ((float)out / 24.0f)) : (int)(330.0f * (1.0f - ease_out((float)f / 18.0f)));
+    u32 top = win < 0 ? 0xFF502848 : me ? 0xFF186028 : 0xFF6C3014, bot = win < 0 ? 0xFF180818 : me ? 0xFF041404 : 0xFF1C0804;
+    u32 col = win < 0 ? C_TEXT : me ? C_YOU : C_MATE;
+    ui_quad(-90 - d, 0, -90 - d, 272, 200 - d, 272, 280 - d, 0, top, bot);
+    ui_quad(280 + d, 0, 200 + d, 272, 570 + d, 272, 570 + d, 0, top, bot);
+    if (d > 0) {                                             // canto dorado mientras se mueve
+        ui_quad(276 - d, 0, 196 - d, 272, 202 - d, 272, 282 - d, 0, C_GOLD, C_GOLD);
+        ui_quad(278 + d, 0, 198 + d, 272, 204 + d, 272, 284 + d, 0, C_GOLD, C_GOLD);
+    }
+    // ---- rayos que giran despacio detrás del título ----
+    if (f > 16 && out < 0) {
+        u32 a = (u32)(f < 46 ? (f - 16) * 2 : 60) << 24;
+        ui_tris_begin();
+        for (int i = 0; i < 12; i++) {
+            float an = (float)i * 0.5235988f + (float)f * 0.006f;
+            ui_tris_quad(240, 92, 240 + (int)(330.0f * fcos(an)), 92 + (int)(330.0f * fsin(an)),
+                         240 + (int)(330.0f * fcos(an + 0.24f)), 92 + (int)(330.0f * fsin(an + 0.24f)), 240, 92,
+                         a | (col & 0xFFFFFF), col & 0xFFFFFF);
+        }
+        ui_tris_end();
+    }
+    // ---- confeti si gano yo ----
+    if (me && f > 28 && out < 0) {
+        static const u32 cc[5] = {0xFF30C8FF, 0xFF50D850, 0xFFFFA040, 0xFF8060FF, 0xFFFFFFFF};
+        ui_rects_begin();
+        for (int i = 0; i < 44; i++) {
+            u32 h = (u32)(i + 3) * 2654435761u;
+            int y = (f - 28) * (int)(2 + (h >> 28) % 3) - (int)((h >> 12) % 200);
+            if (y < -6 || y > 272) continue;
+            ui_rects_add((int)(h % 470) + (int)(8.0f * fsin((float)(f + i * 9) * 0.07f)), y, 3 + (i & 1) * 2, 5 - (i & 1) * 2, cc[i % 5]);
+        }
+        ui_rects_end();
+    }
+    // ---- onda del golpe ----
+    if (f >= 27 && f < 57) {
+        int k = f - 27, r0 = 20 + k * 11;
+        u32 a = (u32)(150 - k * 5) << 24;
+        ui_ring(240, 92, r0, r0 + 14, 40, 0x00FFFFFF, a | 0xFFFFFF);
+    }
+    // ---- quién gana: cae desde muy grande, rebota y sacude ----
+    if (f > 14) {
+        const char *t = b;
+        if (win < 0) t = "¡EMPATE!"; else if (me) t = "¡GANASTE!"; else mini_snprintf(b, sizeof(b), "¡GANÓ %s!", pn);
+        int num = (int)(64.0f * (4.2f - 2.4f * ease_back((float)(f - 14) / 16.0f))), A = f < 22 ? (f - 14) * 32 : 255;
+        int sy = f >= 27 && f < 41 ? (int)((float)(41 - f) * 0.5f * fsin((float)(f - 27) * 1.3f)) : 0, y = 92 + sy;
+        if (out >= 0) { num -= num * out / 48; y -= out * out / 4; }      // sale hacia arriba, a su sitio en el resumen
+        if (A > 255) A = 255;
+        ttc(240, y - 16 * num / 64, win < 0 ? T_CHROME : me ? T_GOLD : T_BLUE, (u32)A << 24 | 0xFFFFFF, t, num, 64);
+        if (win >= 0 && f > 30 && out < 0) {
+            int c = (int)(40.0f * ease_back((float)(f - 30) / 14.0f)); if (c > 0) ui_icon(240 - c / 2, 38 - c / 2, c, ICON_CROWN, C_GOLD);
+        }
+    }
+    // ---- por qué: placa que entra deslizándose ----
+    if (f > 38) {
+        const char *t = win < 0 ? "NI UN PUNTO DE DIFERENCIA" : surv ? (me ? (host ? "P2 PALMÓ" : "P1 PALMÓ") : "HAS PALMADO") : own_score != peer.score ? "POR PUNTOS" : "POR PRECISIÓN";
+        int num = 60, w = ui_title_w(t, num, 64) + 60, x = 240 - w / 2 - (int)(420.0f * (1.0f - ease_out((float)(f - 38) / 16.0f)));
+        if (out >= 0) x += out * out;
+        rock_banner(x, 128, w, 36, surv ? 0xFF2424E8 : 0xFF20A0E8, surv ? 0xFF0A0880 : 0xFF0A4880, C_GOLD);
+        tt(x + 30, tty(128, 36, num, 64), T_WHITE, 0xFFFFFFFF, t, num, 64);
+    }
+    // ---- los puntos de los dos, contando, y la explicación ----
+    if (f > 56 && out < 0) {
+        int k = f - 56, A = k < 16 ? k * 16 : 255, up = k < 16 ? (16 - k) : 0;
+        float e = ease_out((float)k / 40.0f);
+        for (int p = 0; p < 2; p++) {
+            int x = 40 + p * 206, y = 178 + up, fell = p ? peer.failed != 0 : i_failed;
+            u32 sc = p ? peer.score : own_score;
+            ui_rect(x, y, 194, 34, amul(0xB0000000, (u32)A)); ui_rect(x, y, 4, 34, amul(p ? C_MATE : C_YOU, (u32)A));
+            ui_text(x + 12, y + 2, amul(p ? C_MATE : C_YOU, (u32)A), p ? pn : "TÚ");
+            if (fell) ui_text(x + 12, y + 16, amul(0xFF6070FF, (u32)A), "CAÍDO");
+            fmt_pts(b, sizeof(b), k >= 40 ? sc : (u32)((float)sc * e));
+            ui_title(x + 184 - ui_title_w(b, 44, 64), tty(y, 34, 44, 64), win == p ? T_GOLD : T_CHROME, (u32)A << 24 | 0xFFFFFF, b, 44, 64);
+        }
+        if (k > 24) {
+            int A2 = k < 40 ? (k - 24) * 16 : 255;
+            fmt_pts(n1, sizeof(n1), own_score > peer.score ? own_score - peer.score : peer.score - own_score);
+            if (win < 0) mini_snprintf(b, sizeof(b), "Mismos puntos y mismo acierto");
+            else if (surv) mini_snprintf(b, sizeof(b), "Quien cae, pierde: aquí no cuentan los puntos");
+            else if (own_score == peer.score) mini_snprintf(b, sizeof(b), "Mismos puntos: decide el acierto");
+            else mini_snprintf(b, sizeof(b), i_failed ? "Caísteis los dos: %s puntos de diferencia" : "%s puntos de diferencia", n1);
+            ui_textc(240, 222, amul(C_TEXT, (u32)A2), b);
+        }
+        if (f >= FIN_SKIP + 20) { const char *c = "× Seguir"; ui_text(468 - ui_text_w(c), 250, C_DIM, c); }
+    }
+}
+static void draw_summary_vs(void);
 static void draw_summary(void) {
     if (!summary_on || !peer_valid) return;
+    if (!versus) { draw_summary_coop(); return; }
+    int fin = fin_ready() && fin_f < FIN_END;
+    if (fin && fin_f == FIN_HOLD) sum_f = 0;                 // las tarjetas entran mientras se abre el telón
+    if (!fin || fin_f < 18 || fin_f >= FIN_HOLD) draw_summary_vs();   // con el telón cerrado no se ve
+    if (fin) draw_finale(fin_f++);
+}
+static void draw_summary_vs(void) {
     int f = sum_f++;
     int pf = peer.st_final && peer.start_rev == start_rev;
     int host = role == ROLE_HOST;
@@ -3045,8 +3410,8 @@ static void draw_summary(void) {
     rock_bg();
     // ---- cartel del título ----
     int win = pf ? song_winner() : -2;
-    const char *title = win == -2 ? "RESULTADOS" : win < 0 ? "¡EMPATE!" : win == 0 ? "¡MVP: TÚ!" : host ? "¡MVP: P2!" : "¡MVP: P1!";
-    if (i_failed) title = "¡OS HAN ABUCHEADO!";
+    const char *title = win == -2 ? "RESULTADOS" : win < 0 ? "¡EMPATE!" : win == 0 ? "¡GANASTE!" : host ? "¡GANÓ P2!" : "¡GANÓ P1!";
+    if (i_failed) title = peer.failed ? "¡HABÉIS CAÍDO!" : "¡HAS CAÍDO!";
     int ti = (f < 12) ? (12 - f) * 30 : 0;          // entra deslizándose desde la izquierda
     int tnum = ui_title_w(title, 1, 1) <= 250 ? 4 : 3;                  // /4: si no cabe (canción a la derecha), a 3/4
     int bw = ui_title_w(title, tnum, 4) + 44; if (bw < 200) bw = 200;
@@ -3062,7 +3427,7 @@ static void draw_summary(void) {
         int dw = ui_text_w(b) + 10;
         ui_rect(468 - dw, 24, dw, 16, diff_col[difficulty & 3]);
         ui_text(473 - dw, 24, 0xFF000000, b);
-        const char *md = game_mode == MODE_SURVIVAL ? "SUPERVIVENCIA" : game_mode == MODE_WARMUP ? "CALENTAMIENTO" : chaos_level ? "CAOS" : 0;
+        const char *md = game_mode == MODE_SURVIVAL ? "SUPERVIVENCIA" : game_mode == MODE_WARMUP ? "CALENTAMIENTO" : chaos_level ? "CAOS" : versus ? "VERSUS" : "COOP";
         if (md) { int mw = ui_text_w(md); ui_text(468 - dw - 8 - mw, 24, chaos_level ? 0xFF30A8FF : C_DIM, md); }
     }
     // ---- tarjetas de los dos jugadores ----
@@ -3082,12 +3447,21 @@ static void draw_summary(void) {
         u32 sc = p ? peer.score : own_score;
         if (f < 50) sc = (u32)((unsigned long long)sc * (u32)f / 50u);
         fmt_pts(b, sizeof(b), sc);
-        int sw = ui_title_w(b, 1, 1);
-        tt(x + w - 16 - sw, tty(y, h, 1, 1), mvp ? T_GOLD : T_CHROME, 0xFFFFFFFF, b, 1, 1);
+        int tn = ui_title_w(b, 1, 1) > 112 ? 3 : 4, sw = ui_title_w(b, tn, 4);      // desde el millón, más pequeño (si no, pisa «MVP»)
+        tt(x + w - 16 - sw, tty(y, h, tn, 4) + (tn < 4 ? 6 : 0), mvp ? T_GOLD : T_CHROME, 0xFFFFFFFF, b, tn, 4);
         if (mvp) {
             int cs = (f / 10) & 1 ? 24 : 22;
             ui_icon(x + 24 + nw, y + 2 - (cs - 22) / 2, cs, ICON_CROWN, C_GOLD);
-            ui_text(x + 50 + nw, y + 5, C_GOLD, "MVP");
+        }
+    }
+    if (f >= 18) for (int p = 0; p < 2; p++) {              // etiquetas sobre el borde de cada tarjeta
+        int x = 12 + p * 234 + 214;
+        for (int k = 0; k < 2; k++) {
+            if (k ? !(p ? peer.failed != 0 : i_failed) : win != p) continue;
+            const char *t = k ? "CAÍDO" : "GANADOR";
+            int w = ui_text_sc_w(t, 3, 4) + 10; x -= w;
+            ui_rect(x, 43, w, 13, k ? 0xFF2020C0 : C_GOLD); ui_text_sc(x + 5, 43, k ? 0xFFFFFFFF : 0xFF000000, t, 3, 4);
+            x -= 4;
         }
     }
     // ---- la carrera: puntos de los dos a lo largo de la canción ----
@@ -3130,40 +3504,38 @@ static void draw_summary(void) {
                 ui_circle(xs[k - 1], yy[k - 1], 3, 0xFFFFFFFF); ui_circle(xs[k - 1], yy[k - 1], 2, c);
             }
         }
-        int sec = T / 1000;
+        int sec = sum_secs;
         mini_snprintf(b, sizeof(b), "%d:%02d · %d cambio%s de líder", sec / 60, sec % 60, changes, changes == 1 ? "" : "s");
         ui_text(460 - ui_text_w(b), 107, C_DIM, b);
     }
     // ---- duelo de cifras: yo a la izquierda, el compañero a la derecha; la mejor en dorado ----
     {
-        static const char *lab[8] = {"FRASES", "RACHA MÁX.", "ÉXTASIS USADOS", "NOTAS", "ÉXTASIS DADO", "RESCATES", "SOCORROS", "CAOS GANADOS"};
+        static const char *lab[8] = {"FRASES", "RACHA MÁX.", "ÉXTASIS USADOS", "", "NOTAS", "DUELOS GANADOS", "", ""};
         u32 v[8][2] = {
-            {st_phrases, peer.st_phrases}, {st_best[0], st_best[1]}, {st_ext_uses[0], st_ext_uses[1]}, {st_hits, peer.st_hits},
-            {st_give[0], st_give[1]}, {st_resc[0], st_resc[1]}, {st_sos[0], st_sos[1]}, {st_cx_wins, peer.st_cx_wins}};
-        int rows = chaos_level ? 8 : 7;
+            {st_phrases, peer.st_phrases}, {st_best[0], st_best[1]}, {st_ext_uses[0], st_ext_uses[1]}, {0, 0}, {st_hits, peer.st_hits},
+            {st_cx_wins, peer.st_cx_wins}, {0, 0}, {0, 0}};
         for (int r = 0; r < 8; r++) {
             int col = r / 4, row = r % 4;
             int x = 12 + col * 234, y = 182 + row * 16, w = 222;
             if (f < 30 + r * 3) continue;                    // aparecen una a una
             ui_rect(x, y, w, 15, row & 1 ? 0x30000000 : 0x60000000);
-            if (r >= rows) continue;
+            if (!lab[r][0]) continue;
             char v1[16], v2[16];
-            if (r == 4) { mini_snprintf(v1, 16, "%u%%", v[r][0]); mini_snprintf(v2, 16, "%u%%", v[r][1]); }
-            else { mini_snprintf(v1, 16, "%u", v[r][0]); mini_snprintf(v2, 16, "%u", v[r][1]); }
-            int neutral = r == 6;                            // pedir socorro no es «ganar»
-            u32 c1 = !neutral && v[r][0] > v[r][1] ? C_GOLD : C_TEXT, c2 = !neutral && v[r][1] > v[r][0] ? C_GOLD : C_TEXT;
-            if (!pf && (r == 0 || r == 3 || r == 7)) c2 = 0xFF808080;
+            mini_snprintf(v1, 16, "%u", v[r][0]); mini_snprintf(v2, 16, "%u", v[r][1]);
+            u32 c1 = v[r][0] > v[r][1] ? C_GOLD : C_TEXT, c2 = v[r][1] > v[r][0] ? C_GOLD : C_TEXT;
+            if (!pf && r != 1 && r != 2) c2 = 0xFF808080;
             ui_text(x + 8, y - 1, c1, v1);
             ui_textc(x + w / 2, y - 1, C_DIM, lab[r]);
             ui_text(x + w - 8 - ui_text_w(v2), y - 1, c2, v2);
-            if (r == 7 && v[7][0] != v[7][1]) ui_icon(v[7][0] > v[7][1] ? x + 14 + ui_text_w(v1) : x + w - 30 - ui_text_w(v2), y - 1, 14, ICON_CROWN, C_GOLD);
+            if (r == 5 && v[5][0] != v[5][1]) ui_icon(v[5][0] > v[5][1] ? x + 14 + ui_text_w(v1) : x + w - 30 - ui_text_w(v2), y - 1, 14, ICON_CROWN, C_GOLD);
         }
     }
     // ---- pie: marcador de la noche y continuar ----
     night_line(b, sizeof(b));
-    if (!pf) ui_text(14, 250, 0xFF808080, "Esperando los datos de tu compañero…");
+    if (peer_still()) ui_text(14, 250, 0xFF60C0FF, host ? "P2 sigue tocando: espera a que termine…" : "P1 sigue tocando: espera a que termine…");
+    else if (!pf) ui_text(14, 250, 0xFF808080, "Esperando los datos de tu compañero…");
     else if (b[0]) ui_text(14, 250, C_OK, b);
-    if (f > 45) {
+    if (f > 45 && !peer_still()) {
         const char *c = "× Continuar";
         int cw = ui_text_w(c) + 16;
         ui_rect(468 - cw, 249, cw, 18, (f / 20) & 1 ? 0xE02424C8 : 0xE0141470);
@@ -3172,6 +3544,127 @@ static void draw_summary(void) {
 }
 
 // ---- selector de canciones del invitado (setlist por turnos) ----
+// ---- resumen de COOP: un solo resultado (puntos y estrellas del equipo) y qué ha puesto cada uno ----
+static void draw_summary_coop(void) {
+    int f = sum_f++;
+    int pf = peer.st_final && peer.start_rev == start_rev;
+    int host = role == ROLE_HOST;
+    const char *pn = host ? "P2" : "P1";
+    char b[96];
+    u32 me = own_score, pe = peer.score, tot = me + pe;
+    star_n = 0;
+    while (star_n < 5 && star_tg[star_n] && tot >= star_tg[star_n]) star_n++;
+    if (star_tg[5] && tot >= star_tg[5] / 100 * DIAMOND_PCT) star_dia = 1;
+    if (star_dia && !i_failed && pf) dia_save(song_hash);                  // para la lista de canciones
+    int gold = dia_nc && (star_dia || (star_tg[5] && tot >= star_tg[5]));      // se enseñan las estrellas del propio juego
+    if (gold && star_dia) { if (f == 1) for (int i = 0; i < 5; i++) dia_palette(i, i * 80); dia_shine(f); }
+    rock_bg();
+    // ---- cartel del título, canción y dificultad ----
+    const char *title = i_failed ? "¡OS HAN ABUCHEADO!" : star_n >= 5 ? "¡MENUDO EQUIPO!" : star_n >= 3 ? "¡BIEN HECHO!" : "¡CANCIÓN SUPERADA!";
+    int ti = f < 12 ? (12 - f) * 30 : 0;
+    int tnum = ui_title_w(title, 1, 1) <= 250 ? 4 : 3;
+    int bw = ui_title_w(title, tnum, 4) + 44; if (bw < 200) bw = 200;
+    rock_banner(12 - ti, 6, bw, 34, i_failed ? 0xFF1010A0 : 0xFF30A040, i_failed ? 0xFF050540 : 0xFF0C4010, C_GOLD);
+    tt(12 + 22 - ti, tty(6, 34, tnum, 4), i_failed ? T_RED : T_GOLD, 0xFFFFFFFF, title, tnum, 4);
+    {
+        const char *st = song_text_by_hash(song_hash, 0);
+        if (!st) st = song_name;
+        int w = ui_text_w(st);
+        if (w <= 152) rb_text(468 - w, 6, C_TEXT, st);
+        else { int w2 = ui_text_sc_w(st, 3, 4); ui_text_sc(468 - (w2 < 152 ? w2 : 152), 8, C_TEXT, st, 3, 4); }
+        mini_snprintf(b, sizeof(b), "%s", diff_name[difficulty & 3]);
+        int dw = ui_text_w(b) + 10;
+        ui_rect(468 - dw, 24, dw, 16, diff_col[difficulty & 3]);
+        ui_text(473 - dw, 24, 0xFF000000, b);
+        const char *md = game_mode == MODE_SURVIVAL ? "SUPERVIVENCIA" : game_mode == MODE_WARMUP ? "CALENTAMIENTO" : chaos_level ? "CAOS" : "COOP";
+        ui_text(468 - dw - 8 - ui_text_w(md), 24, chaos_level ? 0xFF30A8FF : C_DIM, md);
+    }
+    // ---- el equipo: puntos y estrellas ----
+    {
+        int x = 12, y = 48, w = 456, h = 50;
+        rock_banner(x, y, w, h, 0xF0281018, 0xF0080408, C_GOLD);
+        ui_text(x + 26, y + 5, C_DIM, "PUNTOS DEL EQUIPO");
+        u32 sc = f < 50 ? (u32)((unsigned long long)tot * (u32)f / 50u) : tot;
+        fmt_pts(b, sizeof(b), sc);
+        tt(x + 24, y + 18, T_GOLD, 0xFFFFFFFF, b, 1, 1);
+        for (int i = 0; i < 5; i++) {
+            int sx = 288 + i * 34, on = i < star_n && f > 50 + i * 6, sz = on && f < 58 + i * 6 ? 36 : 28;
+            if (on && gold) {                                    // entran doradas y, si toca, saltan a diamante en cascada
+                int k = f - 104 - i * 4, d = star_dia && k >= 0;
+                if (d && k < 22) sz = (int)(30.0f * (k < 6 ? 1.0f + 0.12f * k : 1.0f + 0.72f * (1.0f - ease_out((float)(k - 6) / 16.0f))));
+                else if (sz == 28) sz = 30;
+                dia_coin(sx + 14, y + 25, sz, i, d);
+                continue;
+            }
+            u32 c = !on ? 0xFF383838 : star_dia ? irid_col(f * 3 + i * 80) : 0xFF30C8FF;
+            ui_icon(sx - sz / 2 + 14, y + 25 - sz / 2, sz, ICON_STAR, c);
+        }
+    }
+    // ---- qué ha puesto cada uno ----
+    int pm = tot ? (int)(((unsigned long long)me * 100u + tot / 2) / tot) : 50;
+    {
+        int x = 12, y = 104, w = 456, h = 26;
+        int k = f < 20 ? 0 : f < 60 ? (f - 20) * 256 / 40 : 256;
+        int cut = w / 2 + (w * pm / 100 - w / 2) * k / 256;        // empieza a medias y se coloca
+        ui_rect(x - 2, y - 2, w + 4, h + 4, 0xFF101010);
+        ui_grad(x, y, cut, h, 0xFF58D058, 0xFF186818);
+        ui_grad(x + cut, y, w - cut, h, 0xFFFFB050, 0xFF804010);
+        ui_rect(x + cut - 1, y - 3, 3, h + 6, 0xFFFFFFFF);
+        char t[16];
+        fmt_pts(t, sizeof(t), me); mini_snprintf(b, sizeof(b), "TÚ %d%%", pm);
+        if (cut > 60) rb_text(x + 8, y + 5, C_TEXT, b);
+        if (cut > 150) ui_text(x + 14 + ui_text_w(b), y + 5, 0xC0FFFFFF, t);
+        fmt_pts(t, sizeof(t), pe); mini_snprintf(b, sizeof(b), "%d%% %s", 100 - pm, pn);
+        if (w - cut > 60) rb_text(x + w - 8 - ui_text_w(b), y + 5, C_TEXT, b);
+        if (w - cut > 150) ui_text(x + w - 14 - ui_text_w(b) - ui_text_w(t), y + 5, 0xC0FFFFFF, t);
+    }
+    // ---- la canción, entre los dos: puntos acumulados, lo tuyo abajo y lo suyo encima ----
+    ui_rect(12, 136, 456, 44, 0xA0000000);
+    {
+        int n = gr_n + 2;
+        short xs[GR_MAX + 2], ym[GR_MAX + 2], yt[GR_MAX + 2], base[GR_MAX + 2];
+        s32 T = gr_end_ms > gr_n * gr_step ? gr_end_ms : gr_n * gr_step; if (T <= 0) T = 1;
+        u32 mx = tot ? tot : 1;
+        for (int i = 0; i < gr_n; i++) if (gr_me[i] + gr_pe[i] > mx) mx = gr_me[i] + gr_pe[i];
+        for (int i = 0; i < n; i++) {
+            u32 vm = i == 0 ? 0 : i == n - 1 ? me : gr_me[i - 1], vp = i == 0 ? 0 : i == n - 1 ? pe : gr_pe[i - 1];
+            s32 tm = i == 0 ? 0 : i == n - 1 ? T : i * gr_step;
+            xs[i] = (short)(14 + (int)(452LL * tm / T));
+            ym[i] = (short)(178 - (int)(38ull * vm / mx)); yt[i] = (short)(178 - (int)(38ull * (vm + vp) / mx)); base[i] = 178;
+        }
+        int k = f < 15 ? 1 : 1 + (f - 15) * (n - 1) / 45; if (k > n) k = n;
+        if (k >= 2) { ui_band(xs, yt, ym, k, 0xE0FFA040, 0xA0804010); ui_band(xs, ym, base, k, 0xE050D850, 0xA0186818); }
+        int sec = sum_secs;
+        ui_text(18, 137, C_GOLD, "LA CANCIÓN, ENTRE LOS DOS");
+        mini_snprintf(b, sizeof(b), "%d:%02d", sec / 60, sec % 60); ui_text(18, 152, C_DIM, b);
+    }
+    // ---- cifras de cada uno, sin ganador ----
+    {
+        static const char *lab[8] = {"ACIERTO", "NOTAS", "FRASES", "RACHA MÁX.", "ÉXTASIS USADOS", "ÉXTASIS DADO", "RESCATES", "SOCORROS"};
+        u32 v[8][2] = {
+            {(u32)acc_pct(st_hits, st_notes), (u32)acc_pct(peer.st_hits, peer.st_notes)}, {st_hits, peer.st_hits}, {st_phrases, peer.st_phrases},
+            {st_best[0], st_best[1]}, {st_ext_uses[0], st_ext_uses[1]}, {st_give[0], st_give[1]}, {st_resc[0], st_resc[1]}, {st_sos[0], st_sos[1]}};
+        for (int r = 0; r < 8; r++) {
+            int x = 12 + (r / 4) * 234, y = 184 + (r % 4) * 16, w = 222;
+            if (f < 30 + r * 3) continue;
+            ui_rect(x, y, w, 15, r & 1 ? 0x30000000 : 0x60000000);
+            const char *u = r == 0 || r == 5 ? "%" : "";
+            mini_snprintf(b, sizeof(b), "%u%s", v[r][0], u); ui_text(x + 8, y - 1, C_YOU, b);
+            ui_textc(x + w / 2, y - 1, C_DIM, lab[r]);
+            mini_snprintf(b, sizeof(b), "%u%s", v[r][1], u); ui_text(x + w - 8 - ui_text_w(b), y - 1, !pf && r < 3 ? 0xFF808080 : C_MATE, b);
+        }
+    }
+    night_line(b, sizeof(b));
+    if (!pf) ui_text(14, 252, 0xFF808080, "Esperando los datos de tu compañero…");
+    else if (b[0]) ui_text(14, 252, C_OK, b);
+    if (f > 45) {
+        const char *c = "× Continuar";
+        int cw = ui_text_w(c) + 16;
+        ui_rect(468 - cw, 251, cw, 18, (f / 20) & 1 ? 0xE02424C8 : 0xE0141470);
+        rb_text(476 - cw, 252, C_TEXT, c);
+    }
+}
+
 static const char *song_name_at(u32 t, int i) {
     u32 s = R32(t + 0x3C + i * 0x114);
     return valid_ptr(s & ~3) ? (const char *)s : "?";
@@ -3386,7 +3879,7 @@ static int pause_controls_tick(void) {
 static void do_cmd(int c) {
     if (c == CMD_RESUME && (phase == PH_PAUSE || phase == PH_HOLD)) {
         int extra = 0;
-        if (peer_valid && hold_ms > peer.song_ms) extra = (hold_ms - peer.song_ms) * 60 / 1000;   // voy adelantado: espero más
+        if (peer_valid && peer.phase != PH_END && hold_ms > peer.song_ms) extra = (hold_ms - peer.song_ms) * 60 / 1000;   // voy adelantado: espero más
         if (extra > 600) extra = 600;
         resume_frames = (phase == PH_HOLD ? 120 : 30) + extra;
     } else if (c == CMD_ABANDON && (phase == PH_PAUSE || phase == PH_HOLD)) {
@@ -3470,6 +3963,7 @@ void mp_debug_poll(void) {
     { u32 g = game_ptr(); g_dbg.mult100 = g ? (u32)(GAME_MULT(g) * 100) : 0;
       g_dbg.captured = 0; if (g) for (int t = 0; t < 4; t++) if (TRK_CLEAR_A(g, t)) g_dbg.captured |= 1 << t; }
     strncpy(g_dbg.top, ui_top_menu(), 31);
+    g_dbg.versus = versus; g_dbg.own_score = own_score; g_dbg.peer_score = peer.score; g_dbg.failed = (u32)i_failed; g_dbg.ph_peer = peer.phase;
     u32 c = g_dbg.cmd;
     if (!c) return;
     g_dbg.cmd = 0;
@@ -3511,6 +4005,7 @@ void mp_debug_poll(void) {
     case 26: dbg_combo = PSP_CTRL_SELECT | PSP_CTRL_LEFT; break;                            // pruebas: SELECT + ◄ (a la de 3)
     case 27: dbg_combo = PSP_CTRL_SELECT | PSP_CTRL_UP; break;                              // pruebas: SELECT + ▲ (socorro)
     case 21: { extern volatile int g_ov_off; g_ov_off = g_dbg.arg[0]; break; }   // pruebas: overlay apagado
+    case 32: versus = (u8)(g_dbg.arg[0] != 0); break;                                      // pruebas: COOP / VERSUS
     case 11: own_score += g_dbg.arg[0]; break;                                             // sumar puntos (pruebas)
     case 10: { u32 g = game_ptr(); if (g) GAME_MULT(g) = (float)g_dbg.arg[0]; break; }
     }
@@ -3540,6 +4035,7 @@ void mp_frame(void) {
     g_combo_ok = 0; g_mirror = 0; g_radio = 0;
     ui_begin();
     menu_native_tick();
+    dia_list_tick();
     pr_text_tick(phase == PH_OFF && pa_ok);    // «PRÁCTICA» en la pantalla de canción fallada
 
     // red
@@ -3660,7 +4156,7 @@ void mp_frame(void) {
             g_block_input = 1;
             if (peer_valid && peer.start_rev != start_seen && (peer.phase == PH_LOAD || peer.phase == PH_HOLD)) {
                 start_seen = peer.start_rev; start_rev = peer.start_rev;
-                song_hash = peer.song_hash; difficulty = peer.difficulty; host_mask = peer.host_mask; duel_mode = peer.duel; game_mode = peer.mode % MODE_N; nofail = peer.nofail; chaos_level = peer.cx_level % CHAOS_N; cx_custom = peer.cx_custom | ((u64)peer.cx_custom_hi << 32); turns = peer.turns;
+                song_hash = peer.song_hash; difficulty = peer.difficulty; host_mask = peer.host_mask; duel_mode = peer.duel; game_mode = peer.mode % MODE_N; nofail = peer.nofail; chaos_level = peer.cx_level % CHAOS_N; cx_custom = peer.cx_custom | ((u64)peer.cx_custom_hi << 32); turns = peer.turns; versus = peer.versus;
                 memcpy(song_name, peer.song_name, sizeof(song_name));
                 begin_load(); break;
             }
@@ -3691,10 +4187,18 @@ void mp_frame(void) {
         if (pressed & PSP_CTRL_DOWN) cursor = (cursor + 1) % nrows;
         if ((pressed & PSP_CTRL_START) && role == ROLE_HOST) cursor = SETUP_GO;   // START salta al botón (no empieza)
         if ((pressed & PSP_CTRL_CROSS) && cursor < SETUP_GO) pressed |= PSP_CTRL_RIGHT;   // × en una opción = cambiarla
+        if (role == ROLE_HOST && (pressed & (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER))) {   // L = COOP, R = VERSUS
+            versus = (pressed & PSP_CTRL_RTRIGGER) != 0;
+            if (versus && game_mode == MODE_SURVIVAL) game_mode = MODE_NORMAL;
+        }
         int toggle = pressed & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT);
         if (cursor == 4) { if (toggle && role == ROLE_HOST) duel_mode ^= 1; toggle = 0; }
         if (cursor == 5) {
-            if (toggle && role == ROLE_HOST) game_mode = (game_mode + ((pressed & PSP_CTRL_LEFT) ? MODE_N - 1 : 1)) % MODE_N;
+            if (toggle && role == ROLE_HOST) {
+                int d = (pressed & PSP_CTRL_LEFT) ? MODE_N - 1 : 1;
+                game_mode = (game_mode + d) % MODE_N;
+                if (versus && game_mode == MODE_SURVIVAL) game_mode = (game_mode + d) % MODE_N;   // saltar a lo del otro: solo COOP
+            }
             toggle = 0;
         }
         if (cursor == 6) { if (toggle && role == ROLE_HOST && game_mode == MODE_NORMAL) nofail ^= 1; toggle = 0; }
@@ -3722,7 +4226,7 @@ void mp_frame(void) {
         } else {
             if (peer_valid) {
                 if (toggle) { req_mask = (peer.host_mask ^ (1 << cursor)) & 0x0F; req_rev++; }
-                host_mask = peer.host_mask; duel_mode = peer.duel; game_mode = peer.mode % MODE_N; nofail = peer.nofail; chaos_level = peer.cx_level % CHAOS_N; cx_custom = peer.cx_custom | ((u64)peer.cx_custom_hi << 32); turns = peer.turns;
+                host_mask = peer.host_mask; duel_mode = peer.duel; game_mode = peer.mode % MODE_N; nofail = peer.nofail; chaos_level = peer.cx_level % CHAOS_N; cx_custom = peer.cx_custom | ((u64)peer.cx_custom_hi << 32); turns = peer.turns; versus = peer.versus;
                 if (peer.start_rev != start_seen) {
                     start_seen = peer.start_rev;
                     song_hash = peer.song_hash; difficulty = peer.difficulty;
@@ -3775,7 +4279,7 @@ void mp_frame(void) {
         if (top_is("Success") || top_is("PostSuccess") || top_is("Failed_QP") || !ui_stack_has("HUD")) {
             if (top_is("Failed_QP")) i_failed = 1;
             end_ok = top_is("Success") || top_is("PostSuccess") || top_is("Failed_QP");
-            summary_on = end_ok; sum_f = 0; sum_rel = 0;
+            summary_on = end_ok; sum_f = 0; sum_rel = 0; fin_f = 0;
             turbo_set(0);
             phase = PH_END; logf("mp: fin de cancion (%s) sus=%d", ui_top_menu(), g_sus_fixes); break;
         }
@@ -3783,7 +4287,8 @@ void mp_frame(void) {
             bm_set_track(first_own_track());
         if (g && peer_valid) {
             for (int t = 0; t < 4; t++)
-                if (!(my_mask & (1 << t)) && !revive_grace[t]) TRK_ENERGY(g, t) = peer.energy[t];
+                if (!(versus && can_fail()) && !(my_mask & (1 << t)) && !revive_grace[t]) TRK_ENERGY(g, t) = peer.energy[t];
+            if (versus && can_fail()) versus_fail_tick(g);
             sync_dead(g);
             st_tick(g);
             // he empezado a fallar (bandera 0x200 del juego): aviso ya, sin esperar a la pantalla de fallo (~5 s)
@@ -3793,7 +4298,7 @@ void mp_frame(void) {
             // supervivencia. La comprobación de fallo del juego (pista a 0 → muerta; falla con 3 muertas o si el medidor de
             // banda = Σenergías·k − game+0x69C·f baja de 0) solo salta con penalizaciones locales, y las pistas del
             // compañero aquí solo reciben eventos inyectados: se llama a mano.
-            if (can_fail() && peer.start_rev == start_rev && (frame % 20) == 0) {
+            if (!versus && can_fail() && peer.start_rev == start_rev && (frame % 20) == 0) {
                 if (peer.failed) {                      // el compañero ha fallado: fallo yo también
                     RF(g + 0x69C) = 1.0e9f;             // medidor de banda por debajo de 0
                     if ((int)R32(g + 0x690) < 3) R32(g + 0x690) = 3;   // y «3 pistas caídas»: así falla también en un solo
@@ -3805,12 +4310,17 @@ void mp_frame(void) {
                         if (!(my_mask & (1 << t)) && !revive_grace[t] && TRK_ENERGY(g, t) <= 0.0f && !TRK_CLEAR_B(g, t)) { game_fail_check(); break; }
                 }
             }
+            if (versus && peer.failed && peer.start_rev == start_rev && !ko_seen) {
+                ko_seen = 1; toast_red = 0;
+                set_toast(role == ROLE_HOST ? "¡P2 HA CAÍDO!" : "¡P1 HA CAÍDO!");
+                logf("mp: versus, el companero ha caido; sigo");
+            }
             // doble éxtasis
             int ext = GAME_EXT_ON(g) != 0;
             if (ext && !my_ext_on) my_ext_start = (s32)GAME_TIME_MS(g);
             my_ext_on = ext;
             int dt = my_ext_start - peer.ext_start_ms; if (dt < 0) dt = -dt;
-            int dbl = ext && peer.ext_on && peer.phase == PH_PLAY && dt <= DBL_WINDOW_MS && (int)GAME_MULT(g) >= 5;
+            int dbl = !versus && ext && peer.ext_on && peer.phase == PH_PLAY && dt <= DBL_WINDOW_MS && (int)GAME_MULT(g) >= 5;
             if (dbl && !dbl_on) { set_toast("¡DOBLE ÉXTASIS!  ×20"); toast_red = 1; logf("mp: doble extasis (dt=%d ms)", dt); }
             dbl_on = dbl;
             // puntuación conjunta (en doble éxtasis lo que el juego cuenta a x11 pasa a contar x20)
@@ -3819,7 +4329,7 @@ void mp_frame(void) {
                 u32 d = cur - score_written;
                 // acaba de terminar el solo del compañero: mi consola ha sumado su bonus con los aciertos copiados;
                 // ese bonus ya lo cuenta la suya, así que lo quito de mi parte
-                if (!duel_mode && solo_trk >= 0 && !(my_mask & (1 << solo_trk)) && !(GAME_FLAGS(g) & 0x10)) {
+                if (!versus && !duel_mode && solo_trk >= 0 && !(my_mask & (1 << solo_trk)) && !(GAME_FLAGS(g) & 0x10)) {
                     int t = (int)R32(g + 0x6D0); if (t < 1) t = 1;
                     float h = (float)(int)R32(g + 0x6C8), r = h / (float)t;
                     u32 bonus = (u32)(int)(h * r * r * (float)(int)R32(0x08B5B658));
@@ -3846,10 +4356,10 @@ void mp_frame(void) {
                 }
                 own_score += d;
             }
-            score_written = own_score + (peer.phase >= PH_PLAY && peer.phase <= PH_END && peer.start_rev == start_rev ? peer.score : 0);
+            score_written = own_score + (!versus && peer.phase >= PH_PLAY && peer.phase <= PH_END && peer.start_rev == start_rev ? peer.score : 0);
             GAME_SCORE(g) = score_written;
             // multiplicador compartido: si sigue distinto 1,5 s seguidos (no es un evento en camino), el invitado toma el del anfitrión
-            if (role == ROLE_CLIENT && peer.phase == PH_PLAY && (int)peer.mult != (int)GAME_MULT(g)) {
+            if (!versus && role == ROLE_CLIENT && peer.phase == PH_PLAY && (int)peer.mult != (int)GAME_MULT(g)) {
                 if (++mult_mismatch > 90) { GAME_MULT(g) = peer.mult; mult_mismatch = 0; }
             } else mult_mismatch = 0;
             // deriva entre los dos relojes de canción: el que va adelantado frena su audio
@@ -3875,6 +4385,8 @@ void mp_frame(void) {
         {
             int st = (g && (GAME_FLAGS(g) & 0x10)) ? (int)R32(g + 0x678) : -1;
             if (st > 3) st = -1;
+            if (phase == PH_PLAY) solo_windows_update();
+            if (st >= 0 && mp_hide_solo(st)) { GAME_FLAGS(g) &= ~0x10u; st = -1; }   // la pista ha cambiado de dueño en pleno solo (caos)
             if (st >= 0) {
                 if (st != solo_trk) {   // empieza un solo
                     char b[64];
@@ -3890,7 +4402,9 @@ void mp_frame(void) {
                 } else if (!(my_mask & (1 << st))) {
                     if (peer_valid) R32(g + 0x6C8) = peer.solo_hits;            // su progreso real
                     if (GAME_TRACK(g) != bt && bt < 4 && (my_mask & (1 << bt))) sink_set_active((int)bt);   // sigo viendo lo mío
-                }
+                } else if ((int)GAME_TRACK(g) != st || (int)bt != st) {   // mi solo y no estoy en él (el juego me lleva; por si se pierde el salto)
+                    if (++solo_lost > 30) { solo_lost = 0; bm_set_track(st); if ((int)GAME_TRACK(g) != st) sink_set_active(st); logf("mp: llevado a mi solo"); }
+                } else solo_lost = 0;
             } else if (solo_trk >= 0 && duel_mode && g) {   // acaba un solo en duelo: esperar a los últimos datos del otro
                 int t = (int)R32(g + 0x6D0); if (t < 1) t = 1;
                 duel_my_hits = (int)R32(g + 0x6C8);
@@ -3954,6 +4468,7 @@ void mp_frame(void) {
         if (sum_rel && !(g_pad.buttons & SUM_BTNS)) sum_rel = 0;
         g_block_input = macro_busy() || (summary_on && peer_valid) || sum_rel;   // el resumen tapa la pantalla: el juego no ve nada
         my_mask = 0;
+        if (peer_valid) { pause_seen = peer.pause_rev; cmd_seen = peer.cmd_rev; }   // VERSUS: las pausas del que sigue tocando no son para mí
         if (!macro_busy() && (top_is("MainMenu") || top_is("QuickPlaySelect"))) { phase = PH_PICK; summary_on = 0; }
         // Tras los resultados el juego ofrece NUEVA CANCIÓN / REPETIR / ABANDONAR (o, si se falla, REINTENTAR … NUEVA
         // CANCIÓN …): repetir o abandonar por libre deja al compañero colgado, así que se elige NUEVA CANCIÓN sola.

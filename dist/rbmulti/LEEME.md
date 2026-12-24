@@ -1,11 +1,10 @@
-# Rock Band Unplugged (EUR, ULES01243) — Multijugador para 2 en PPSSPP · RBU UNSTABLE
+# Rock Band Unplugged (EUR, ULES01243) — Multijugador para 2 en PPSSPP
 
-> **Rama de pruebas (RBU Unstable).** No se conecta con la versión estable: las dos consolas tienen que llevar la
-> misma. En el menú del plugin pone «MULTIJUGADOR · UNSTABLE».
+> Las dos consolas tienen que llevar **la misma versión**: la 1.1 no se conecta con la 1.0.
 
-Plugin para PPSSPP que añade un modo cooperativo para dos consolas en la misma red: los dos tocáis **la misma
+Plugin para PPSSPP que añade multijugador (COOP o VERSUS) para dos consolas en la misma red: los dos tocáis **la misma
 canción a la vez**, repartiéndoos los 4 instrumentos (de **1 a 3 cada uno**). Lo que hace tu compañero con sus pistas (aciertos,
-fallos, energía, pistas despejadas) se ve y se oye en tu pantalla, y la puntuación es conjunta.
+fallos, energía, pistas despejadas) se ve y se oye en tu pantalla. En COOP la puntuación es de los dos; en VERSUS, cada uno lleva la suya.
 
 ## Instalación (en las dos consolas)
 
@@ -48,6 +47,19 @@ fallos, energía, pistas despejadas) se ve y se oye en tu pantalla, y la puntuac
 
 En CALENTAMIENTO y en NORMAL con «SIN FALLO» no se puede fallar la canción; en NORMAL sin «SIN FALLO» y en SUPERVIVENCIA sí. Los solos los toca el dueño del instrumento (o los dos, con «DUELO DE SOLOS»). Las dos consolas tienen que llevar la misma versión del plugin.
 
+## COOP o VERSUS (lo elige el anfitrión en el reparto, con L y R)
+
+| | COOP | VERSUS |
+|---|---|---|
+| **Combo, puntos y estrellas** | De los dos: si uno falla, lo perdéis los dos | Cada uno los suyos |
+| **Si alguien cae** (sin la casilla SIN FALLO) | Falláis la canción los dos | Quien cae, pierde; el otro sigue tocando |
+| **Doble éxtasis ×20** | Sí | No |
+| **SELECT** | Ayudas y marcador | Solo el marcador (la cruceta sigue tocando notas) |
+| **En la esquina** | «SELECT · ayuda» | Cuántos puntos le sacas (▲) o te saca (▼) |
+| **Resumen** | Puntos y estrellas del equipo, y qué % ha puesto cada uno | Quién gana y por qué, y «LA CARRERA» |
+
+En VERSUS no hay SUPERVIVENCIA. Para que los solos sean justos, activad **DUELO DE SOLOS**: los tocáis los dos.
+
 ## Opciones del reparto (las elige el anfitrión)
 
 - **DUELO DE SOLOS**: en cada solo tocáis los dos el mismo instrumento y gana el que saque más %.
@@ -73,11 +85,12 @@ En CALENTAMIENTO y en NORMAL con «SIN FALLO» no se puede fallar la canción; e
 
 La barra de éxtasis es de cada uno: solo la llenan tus frases.
 
-**Estrellas de diamante** (solo en experto): después de las 5 estrellas y de las doradas, si llegáis a un 20 % más de
-puntos que las doradas, las cinco estrellas se vuelven de diamante de golpe. ¡Sorpresa!
+**Estrellas de diamante** (solo en COOP y en experto): después de las 5 estrellas y de las doradas, si llegáis a un 5 % más de
+puntos que las doradas, las cinco estrellas se vuelven de diamante de golpe. ¡Sorpresa! También salen así en el resumen y, mientras
+estéis conectados, en la lista de canciones.
 
 Además, siempre: un destello en tu pista con cada acierto de tu compañero («ecos») y, al acabar cada canción, un
-**resumen** con el MVP, puntos, % de acierto y frases de cada uno, el Rey del caos y el marcador de toda la noche
+**resumen** con puntos, % de acierto y frases de cada uno, el Rey del caos y el marcador de toda la noche
 (se queda hasta que lo cierras con ×).
 
 ## Problemas habituales

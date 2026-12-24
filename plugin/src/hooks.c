@@ -137,6 +137,7 @@ static void frame_pre(void) {
 }
 static void frame_tick(void) { mp_frame(); }
 
+volatile int g_versus;
 volatile int g_shake_x, g_shake_y;
 static int hk_setfb(void *top, int bufw, int fmt, int sync) {
     if (top) ui_flip(top, bufw, fmt);
@@ -365,6 +366,8 @@ void inject_event(int slot, int track, int a2, int a3, float ms) {
     // el multiplicador y la puntuación no los tocan los eventos inyectados (se sincronizan aparte)
     // ni el éxtasis: cada uno llena su barra con sus propias frases (game+0x694)
     float mult = GAME_MULT(g); u32 score = GAME_SCORE(g); float ext = RF(g + 0x694);
+    int ve = g_versus && track >= 0 && track < 4; float en = 0;
+    if (ve) { en = TRK_ENERGY(g, track); TRK_ENERGY(g, track) = 1.0f; }   // que sus fallos no maten aquí la pista
     static s32 phrase[8] __attribute__((aligned(16)));
     if (slot == 0x24) {   // frase completada: el sink solo lee los 2 primeros campos de la frase
         memset(phrase, 0, sizeof(phrase));
@@ -382,6 +385,7 @@ void inject_event(int slot, int track, int a2, int a3, float ms) {
     if (track >= 0 && track < 4 && track != (int)GAME_TRACK(g) && R32(G_SUS_CNT + 4 * track)) sus_clear(g, track);
     g_wd_where = 0;
     GAME_MULT(g) = mult; GAME_SCORE(g) = score; RF(g + 0x694) = ext;
+    if (ve) TRK_ENERGY(g, track) = en;
 }
 
 // ---- BeatMatcher::SetTrack ----
@@ -420,6 +424,74 @@ void bm_set_track(int track) {
 
 // ---- liberación de pistas capturadas (cadencia de frases) ----
 #define MIPS_JAL(a) (0x0C000000u | (((u32)(a) >> 2) & 0x03FFFFFFu))
+// VERSUS sin duelo (usuario, 2026-12-21): el solo del compañero no existe en mi consola. Mientras se procesa SU pista se pone
+// CFG_NOSOLO, así sus gemas de solo son notas normales, game+0x664 no coge el 0x10 y el juego no me vacía las mías.
+static void hk_gem(int g, int track) {
+    int hide = mp_hide_solo(track) && !(R32(G_CFG) & CFG_NOSOLO);
+    if (hide) R32(G_CFG) |= CFG_NOSOLO;
+    call16((void *)FN_GEM, (void *)g, track, 0, 0, 0, 0, 0, 0, 0);
+    if (hide) R32(G_CFG) &= ~CFG_NOSOLO;
+}
+// Al cargar, el juego borra las notas de las demás pistas durante cada solo (así solo se puede tocar el solo). Con los del
+// compañero ocultos eso me dejaba la autopista vacía 20 s: sus ventanas no se aplican. Se guardan todas porque el caos
+// puede cambiar de manos los instrumentos en mitad de la canción.
+// los datos de la canción pueden quedar por encima de 0x0A000000 («memory = 40»): valid_ptr no sirve aquí
+static int song_data(u32 p) { return p >= 0x08800000 && p < 0x0C000000 && !(p & 3); }
+#define SOLOWIN_MAX 72
+static struct { float a, b; s8 solo, track; } solowin[SOLOWIN_MAX];
+static int n_solowin; static u8 solowin_hidden;
+static void hk_soloprep(void *song) {
+    n_solowin = 0; solowin_hidden = 0;
+    for (int t = 0; t < 4; t++) if (mp_hide_solo(t)) solowin_hidden |= 1 << t;
+    call16((void *)FN_SOLOPREP, song, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (solowin_hidden) logf("solos: ventanas %d, ocultas las de %x", n_solowin, solowin_hidden);
+}
+static void solowin_apply(float a, float b, void *song, int track, int solo) {
+    if (n_solowin < SOLOWIN_MAX) {
+        solowin[n_solowin].a = a; solowin[n_solowin].b = b; solowin[n_solowin].solo = solo; solowin[n_solowin++].track = track;
+    } else solo = track;                                   // no debería pasar: 3 solos por pista
+    if (solo >= 0 && (solowin_hidden & (1 << solo))) return;
+    call16((void *)FN_BLANK, song, track, 0, 0, 0, 0, 0, a, b);
+}
+// La 1.ª ventana acaba justo donde acaba el solo: con eso se sabe de qué pista es (vectores {ptr, n, cap} en canción+0x58, 0xC por pista).
+static void hk_blank1(float a, float b, void *song, int track) {
+    int solo = -1;
+    for (int t = 0; t < 4 && solo < 0; t++) {
+        u32 v = (u32)song + 0x58 + t * 0xC, d = R32(v), n = R32(v + 4);
+        if (n && n < 16 && song_data(d)) for (u32 i = 0; i < n; i++) if (RF(d + i * 0x14) + RF(d + i * 0x14 + 4) == b) { solo = t; if (!(solowin_hidden & (1 << t))) break; }
+    }
+    if (solo < 0) logf("solos: ventana sin dueno (pista %d)", track);
+    solowin_apply(a, b, song, track, solo);
+}
+static void hk_blank2(float a, float b, void *song, int track) { solowin_apply(a, b, song, track, track); }
+
+static void solowin_restore(u32 s, int t, float a, float b) {   // quita la marca de borrado de carga (bit 4) en [a, b]
+    u32 k = R32(R32(s + 0xD4) + 4 * t) * 4;
+    u32 o = R32(R32(R32(R32(s + 0xEC) + k)) + 4 * t), i = R32(R32(R32(R32(R32(R32(s + 0x104) + k)))) + 4 * t);
+    if (!song_data(o) || !song_data(i)) return;
+    u32 d = R32(o + 8), n = R32(o + 0x10), f = R32(i + 4);
+    if (n > R32(i + 0xC)) n = R32(i + 0xC);
+    for (u32 j = 0; j < n; j++) {
+        float ms = RF(d + j * 0x14);
+        if (ms >= a && ms <= b && (R8(f + j) & 4)) R8(f + j) &= ~7;
+    }
+}
+void solo_windows_update(void) {
+    u32 s = song_ptr(), g = game_ptr(); int h = 0;
+    if (!s || !g || !n_solowin) return;
+    for (int t = 0; t < 4; t++) if (mp_hide_solo(t)) h |= 1 << t;
+    if (h == solowin_hidden) return;
+    float now = GAME_TIME_MS(g);
+    for (int i = 0; i < n_solowin; i++)
+        if (solowin[i].solo >= 0 && solowin[i].b > now && (h & ~solowin_hidden & (1 << solowin[i].solo)))
+            solowin_restore(s, solowin[i].track, solowin[i].a > now ? solowin[i].a : now, solowin[i].b);
+    // los que vuelven a ser míos y aún no han empezado (y los que ya lo eran, por si se solapan con uno recién quitado)
+    for (int i = 0; i < n_solowin; i++)
+        if (solowin[i].solo >= 0 && solowin[i].a > now && !(h & (1 << solowin[i].solo)))
+            call16((void *)FN_BLANK, (void *)s, solowin[i].track, 0, 0, 0, 0, 0, solowin[i].a, solowin[i].b);
+    solowin_hidden = h;
+    logf("solos: ahora ocultos los de %x", h);
+}
 static void hk_release(int *queue) { g_wd_where = 2; mp_release(queue); g_wd_where = 0; }
 
 // ---- caos «botones del revés»: tras traducir el mando a acciones (FN_INPUT), rojo ↔ azul y amarillo ↔ verde ----
@@ -461,6 +533,14 @@ int hooks_install(void) {
         R32(JAL_RELEASE) = MIPS_JAL(hk_release);
         flush((void *)JAL_RELEASE, 4);
     } else logf("hooks: la llamada a la liberacion no es la esperada (%08x)", R32(JAL_RELEASE));
+    if (R32(JAL_GEM) == MIPS_JAL(FN_GEM)) {
+        R32(JAL_GEM) = MIPS_JAL(hk_gem);
+        flush((void *)JAL_GEM, 4);
+    } else logf("hooks: la llamada a las gemas no es la esperada (%08x)", R32(JAL_GEM));
+    if (R32(JAL_SOLOPREP) == MIPS_JAL(FN_SOLOPREP) && R32(JAL_BLANK1) == MIPS_JAL(FN_BLANK) && R32(JAL_BLANK2) == MIPS_JAL(FN_BLANK)) {
+        R32(JAL_SOLOPREP) = MIPS_JAL(hk_soloprep); R32(JAL_BLANK1) = MIPS_JAL(hk_blank1); R32(JAL_BLANK2) = MIPS_JAL(hk_blank2);
+        flush((void *)JAL_SOLOPREP, 4); flush((void *)JAL_BLANK1, 4); flush((void *)JAL_BLANK2, 4);
+    } else logf("hooks: las llamadas al borrado de los solos no son las esperadas");
     for (int i = 0; i < 5; i++) {
         if (R32(jal_input[i]) == MIPS_JAL(FN_INPUT)) { R32(jal_input[i]) = MIPS_JAL(hk_input); flush((void *)jal_input[i], 4); }
         else logf("hooks: la llamada %d a la entrada no es la esperada (%08x)", i, R32(jal_input[i]));

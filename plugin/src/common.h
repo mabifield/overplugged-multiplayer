@@ -8,7 +8,7 @@
 #include <pspge.h>
 #include <stdarg.h>
 
-#define PLUGIN_VERSION 11   // RBU Unstable (la estable es la 9): no se enlazan entre sí
+#define PLUGIN_VERSION 12   // 1.1 (COOP / VERSUS). La 1.0 es la 11: no se enlazan entre sí
 #define PLUGIN_DIR "ms0:/PSP/PLUGINS/rbmulti/"
 
 // ---- util.c ----
@@ -48,6 +48,13 @@ u32 rnd32(void);
 #define FN_FAILCHECK 0x08A17384   // fallo de canción si una pista tiene energía <= 0 (sin CFG_NOFAIL)
 #define FN_RELEASE   0x08A80D7C   // libera pistas capturadas (cola de captura en game+0x718)
 #define JAL_RELEASE  0x08A9709C   // única llamada (jal) a FN_RELEASE
+#define FN_GEM       0x08A9701C   // siguiente gema de una pista (juego, pista): arranca los solos y vacía las demás pistas mientras duran
+#define JAL_GEM      0x08AF7AAC   // única llamada (jal) a FN_GEM
+#define FN_SOLOPREP  0x08A92C9C   // al cargar: borra (marca 7) las notas de las demás pistas alrededor de cada solo
+#define JAL_SOLOPREP 0x08AB2FF4   // única llamada
+#define FN_BLANK     0x08A9042C   // (msA, msB, canción, pista) borra las notas de una pista en esa ventana
+#define JAL_BLANK1   0x08A92FC4   // ventana previa + solo, en las 4 pistas
+#define JAL_BLANK2   0x08A932D0   // hueco tras el solo, en su propia pista
 #define G_REL_PENDING 0x08B7DDF8  // estado interno de FN_RELEASE (liberación pendiente)
 
 #define STUB_CTRL_LATCH 0x08B33848
@@ -60,6 +67,8 @@ u32 rnd32(void);
 
 #define R32(a)  (*(volatile u32 *)(a))
 #define RF(a)   (*(volatile float *)(a))
+#define R8(a)   (*(volatile u8 *)(a))
+#define R16(a)  (*(volatile u16 *)(a))
 
 static inline int valid_ptr(u32 p) { return p >= 0x08800000 && p < 0x0A000000 && !(p & 3); }
 static inline u32 game_ptr(void) { u32 g = R32(G_GAME_PTR); return valid_ptr(g) ? g : 0; }
@@ -90,6 +99,7 @@ extern volatile int g_combo_ok;         // SELECT como modificador en canción (
 #define FN_INPUT     0x088FC63C   // mando → acciones lógicas (lo llaman 5 jal; enganchado para «botones del revés»)
 #define G_LOGIC_IN   0x08BEE068   // acciones lógicas: 068 mantenidas, 070, 078, 080 (cada una u32 + u32 alto)
 extern volatile int g_mirror, g_radio;   // caos: botones del revés / radio lejana
+extern volatile int g_versus;             // VERSUS: lo que falle el compañero no toca la energía de aquí
 extern volatile int g_shake_x, g_shake_y;
 extern volatile int g_cam_on; extern volatile float g_cam_a, g_cam_b;   // caos: matriz 2×2 sobre x,y de la proyección (giro y zoom) // caos: terremoto (desplazamiento ≥ 0 de la imagen, en píxeles)
 void mp_on_swing(int track, int lane);    // pulsación de carril (sink +0x0C)
@@ -115,6 +125,8 @@ void game_release(int *queue);          // llama a la FN_RELEASE original
 void mp_frame(void);                             // una vez por fotograma (hilo principal del juego, desde ReadLatch)
 int mp_on_event(int which, int slot, int track, int a2, int a3, float ms); // 1 = descartar
 void mp_after_event(int which, int slot, int track, float mult_before);   // tras el evento local original
+int mp_hide_solo(int track);                       // ¿ignorar los solos de esta pista? (VERSUS sin duelo: los del compañero)
+void solo_windows_update(void);                    // cada fotograma tocando: rehace el borrado si un solo cambia de dueño (caos)
 void mp_release(int *queue);                      // sustituye a la llamada a FN_RELEASE
 int mp_filter_track(int cur, int want);          // pista permitida a la que ir, o -1
 void mp_debug_poll(void);

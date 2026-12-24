@@ -18,10 +18,14 @@ are in Spanish for now.
 | ![Help panel](docs/img/ayuda.jpg) | ![Pause menu](docs/img/pausa.jpg) |
 | **Keep the songs you received** | **Practise a section** |
 | ![Received songs](docs/img/recibidas.jpg) | ![Practice mode](docs/img/practica.jpg) |
+| **End of a COOP song** | **End of a VERSUS song** |
+| ![End of COOP](docs/img/final-coop.jpg) | ![End of VERSUS](docs/img/final-versus.jpg) |
 
 ## Features
 
-- **Two-player games:** synchronised song, with shared score, multiplier and stars.
+- **COOP:** synchronised song, with shared score, multiplier and stars, and a summary of what each player contributed.
+- **VERSUS:** each player has their own score, multiplier and stars. If one fails, the other keeps playing and wins. An animated ending says who won and why.
+- **Diamond stars:** in co-op on Expert, beat the gold stars by 5 %. They use the game's own star, also in the song list.
 - **Song transfer:** if the other player is missing a custom song, it's sent automatically (needs the `rbcustoms` plugin).
 - **Modes:** normal, warm-up, survival, solo duel, chaos and taking turns to pick songs.
 - **Helping each other:** swap instruments, give overdrive, activate it together and call for help.
@@ -37,7 +41,6 @@ The full manual is in [`dist/rbmulti/LEEME.md`](dist/rbmulti/LEEME.md) (in Spani
 | `plugin/src/native_menu.inc`, `practice.inc` | The in-game menu and practice mode |
 | `plugin/src/hooks.c`, `net.c`, `custom.c`, `ui.c` | Game hooks, networking, song transfer and drawing |
 | `dist/rbmulti/` | The compiled plugin |
-| `MODLOG.md` | Technical diary: game addresses, decisions and pitfalls (in Spanish) |
 
 You need [pspdev](https://github.com/pspdev/pspdev) to build it: `tools/build.sh` uses its container through podman, and
 `tools/build_win.sh` uses WSL. The result goes to `dist/rbmulti/`.

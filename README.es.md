@@ -17,10 +17,14 @@ solas en la Wi-Fi de casa, sin escribir ninguna IP. Aquí está el **código** d
 | ![Ayuda](docs/img/ayuda.jpg) | ![Pausa](docs/img/pausa.jpg) |
 | **Quedarse las canciones recibidas** | **Practicar un trozo** |
 | ![Canciones recibidas](docs/img/recibidas.jpg) | ![Práctica](docs/img/practica.jpg) |
+| **Final de COOP** | **Final de VERSUS** |
+| ![Final de COOP](docs/img/final-coop.jpg) | ![Final de VERSUS](docs/img/final-versus.jpg) |
 
 ## Qué hace
 
-- **Partida para dos:** canción sincronizada, puntuación, multiplicador y estrellas compartidos.
+- **COOP:** canción sincronizada, con puntuación, multiplicador y estrellas compartidos, y lo que ha aportado cada uno.
+- **VERSUS:** cada uno con su puntuación, su multiplicador y sus estrellas. Si uno cae, el otro sigue y gana. Al final, una animación dice quién gana y por qué.
+- **Estrellas de diamante:** en COOP y Experto, pasando un 5 % de las doradas. Son las del propio juego, también en la lista.
 - **Envío de canciones:** si al otro le falta una custom, se le pasa sola (junto con el plugin `rbcustoms`).
 - **Modos:** normal, calentamiento, supervivencia, duelo de solos, caos y setlist por turnos.
 - **Ayuda entre jugadores:** cambiar de instrumento, dar éxtasis, activarlo a la vez y pedir socorro.
@@ -36,7 +40,6 @@ El manual completo está en [`dist/rbmulti/LEEME.md`](dist/rbmulti/LEEME.md).
 | `plugin/src/native_menu.inc`, `practice.inc` | El menú dentro del juego y el modo práctica |
 | `plugin/src/hooks.c`, `net.c`, `custom.c`, `ui.c` | Enganches al juego, red, envío de canciones y dibujo |
 | `dist/rbmulti/` | El plugin compilado |
-| `MODLOG.md` | Diario técnico: direcciones del juego, decisiones y trampas encontradas |
 
 Para compilar hace falta [pspdev](https://github.com/pspdev/pspdev): `tools/build.sh` usa su contenedor con podman y
 `tools/build_win.sh` usa WSL. El resultado queda en `dist/rbmulti/`.
