@@ -1,4 +1,4 @@
-# 🎮 RBU Multiplayer
+# 🎮 Overplugged Multiplayer
 
 **English** · [Español](README.es.md)
 
@@ -8,7 +8,7 @@ Two people play the same song together, each on their own console with their own
 over your home Wi-Fi, with no IP addresses to type in. This repository holds the **source code** of the `rbmulti` plugin.
 
 **Just want to play?** Get it ready to use, with an installer and support for custom songs, from
-**[RBU Custom Songs](https://github.com/mabifield/rbu-custom-songs)**. The instructions are there too. The in-game screens
+**[Overplugged](https://github.com/mabifield/overplugged)**. The instructions are there too. The in-game screens
 are in Spanish for now.
 
 | Choose a game | Split the instruments |

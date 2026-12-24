@@ -30,8 +30,11 @@ static int name_ok(const char *s) {        // solo un nombre de carpeta: llega p
     }
     return n > 0;
 }
+static char bad[FP_NAME];                  // el juego no la ha podido cargar aquí: cuenta como que falta hasta recibirla
+static int is_bad(const char *x) { return bad[0] && !memcmp(bad, x, strlen(x) + 1); }
+void fp_mark_bad(const char *folder) { if (name_ok(folder)) strncpy(bad, folder, FP_NAME); }
 u32 fp_get(const char *folder) {           // FP_WAIT mientras se calcula
-    if (!name_ok(folder)) return FP_NONE;   // así no es una custom
+    if (!name_ok(folder) || is_bad(folder)) return FP_NONE;   // así no es una custom
     if (memcmp(folder, want, strlen(folder) + 1)) {
         int it = sceKernelCpuSuspendIntr();
         strncpy(want, folder, FP_NAME); want_rev++;
@@ -44,8 +47,19 @@ void fp_reset(void) { want_rev++; }        // volver a leer (la canción puede h
 
 static u32 compute_in(const char *pre, const char *f) {
     char path[192]; u8 buf[1024]; u32 c = 0xFFFFFFFFu; int n;
-    mini_snprintf(path, sizeof(path), MUSIC "%s%s/%s.rbu", pre, f, f);
+    // Sin BEATMATCH el juego la esconde de la lista y al cargarla dice «Se ha extraído el Memory Stick»: cuenta como que falta.
+    mini_snprintf(path, sizeof(path), MUSIC "%s%s/BEATMATCH.STR.EDAT", pre, f);
     int fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0) return FP_NONE;
+    // cabecera que exige el juego (o el fichero cifrado original)
+    static const u32 head[4] = {1, 0x4880, 0x80, 0};
+    u32 h[4] = {0, 0, 0, 0};
+    sceIoRead(fd, h, 16);
+    n = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    sceIoClose(fd);
+    if (n < 0x4880 || (memcmp(h, head, 16) && memcmp((u8 *)h + 1, "PSPEDAT", 7))) { logf("huella: %s%s tiene el BEATMATCH mal (%d bytes)", pre, f, n); return FP_NONE; }
+    mini_snprintf(path, sizeof(path), MUSIC "%s%s/%s.rbu", pre, f, f);
+    fd = sceIoOpen(path, PSP_O_RDONLY, 0);
     if (fd < 0) return FP_NONE;            // oficial, o no está
     while ((n = sceIoRead(fd, buf, sizeof(buf))) > 0) c = crc_add(c, buf, n);
     sceIoClose(fd);
@@ -66,8 +80,11 @@ static u32 compute_in(const char *pre, const char *f) {
 }
 static u32 compute(const char *f) { return compute_in("", f); }
 static void apply_tick(void);
+static void dlc_scan(void);
+extern volatile int g_dlc;
 void fp_tick(void) {                       // hilo de red
     apply_tick();
+    if (!g_dlc) dlc_scan();
     if (done_rev == want_rev || !want[0]) return;
     int it = sceKernelCpuSuspendIntr();
     u32 r = want_rev; memcpy(work, want, FP_NAME);
@@ -105,6 +122,36 @@ static void rm_dir(const char *pre, const char *x) {                // solo sus 
     p_dir(d, pre, x);
     int r = sceIoRmdir(d);
     logf("custom: borrada %s%s : %08x", pre, x, r);
+}
+
+// 1 = la carpeta está, pero el juego no puede usarla
+int custom_broken(const char *x) { return name_ok(x) && exists("", x) && (is_bad(x) || compute(x) == FP_NONE); }
+// ¿Hay algún DLC oficial? La lista de canciones descargables sale de un JBnnnnnn.STR.EDAT que solo traen ellos; sin él
+// el juego no puede enseñar ninguna custom. 0 = sin mirar, 1 = sí, 2 = no.
+volatile int g_dlc;
+static void dlc_scan(void) {
+    static SceIoDirent de, df; char p[192]; int found = 0;
+    int d = sceIoDopen(MUSIC);
+    if (d < 0) { g_dlc = d == (int)0x80010002 ? 2 : 1; return; }        // si no se puede mirar, no se impide jugar
+    memset(&de, 0, sizeof(de));
+    while (!found && sceIoDread(d, &de) > 0) {
+        if (de.d_name[0] != '.' && strlen(de.d_name) < 100) {
+            mini_snprintf(p, sizeof(p), MUSIC "%s", de.d_name);
+            int e = sceIoDopen(p);
+            if (e >= 0) {
+                memset(&df, 0, sizeof(df));
+                while (!found && sceIoDread(e, &df) > 0) {
+                    if ((df.d_name[0] | 32) == 'j' && (df.d_name[1] | 32) == 'b' && df.d_name[2] >= '0' && df.d_name[2] <= '9') found = 1;
+                    memset(&df, 0, sizeof(df));
+                }
+                sceIoDclose(e);
+            }
+        }
+        memset(&de, 0, sizeof(de));
+    }
+    sceIoDclose(d);
+    g_dlc = found ? 1 : 2;
+    logf("DLC oficiales: %s", found ? "si" : "NO, las customs no pueden salir");
 }
 
 // ---- lista de recibidas (en disco: sobrevive a un corte) ----
@@ -166,7 +213,8 @@ static Recv *rec_find(const char *x) {
 static int commit(const char *x, u32 fp, u32 size) {
     Recv *r = rec_find(x);
     if (r && exists("", x)) {
-        if (compute(x) != r->fp) return 0;            // la ha cambiado él: no la tocamos
+        u32 now = compute(x);
+        if (now != r->fp && now != FP_NONE && !is_bad(x)) return 0;   // la ha cambiado él: no la tocamos (si está rota, sí)
         rm_dir("", x);
         if (exists("", x)) return 0;                  // no se pudo borrar del todo
         r->fp = fp; r->size = size;
@@ -175,6 +223,7 @@ static int commit(const char *x, u32 fp, u32 size) {
     }
     if (r) rec_drop((int)(r - g_recv));
     if (g_recv_n >= RECV_MAX) return 0;
+    if (custom_broken(x)) rm_dir("", x);              // la suya no vale y él ha dicho que sí: fuera (la buena ya está entera en TMP_)
     int own = exists("", x);
     if (own && exists("COPIA_", x)) return 0;         // hay una copia de antes: mejor no seguir
     r = &g_recv[g_recv_n];
@@ -186,7 +235,8 @@ static int commit(const char *x, u32 fp, u32 size) {
         if (sceIoRead(fd, buf, 100) == 100) { memcpy(r->title, buf + 4, FP_NAME - 1); memcpy(r->artist, buf + 52, FP_NAME - 1); }
         sceIoClose(fd);
     }
-    r->fp = fp; r->size = size; r->had_own = own; r->keep = !own;
+    r->fp = fp; r->size = size; r->had_own = own;
+    r->keep = !own || compute(x) == FP_NONE || is_bad(x);   // si la suya estaba incompleta, de entrada se queda la buena
     g_recv_n++;
     if (!rec_save()) { g_recv_n--; return 0; }        // sin apuntarla no se toca nada
     if (own && !ren("", x, "COPIA_")) { rec_drop(g_recv_n - 1); return 0; }
@@ -357,7 +407,9 @@ static int do_recv(int s) {
     u32 ms = (sceKernelGetSystemTimeLow() - t0) / 1000 + 1;
     logf("recibo: %d bytes en %d ms, huella %08x (esperada %08x)", g_x_total, ms, fp, xfp);
     if (fp != xfp) return 0;
-    return commit(xfolder, fp, g_x_total);
+    if (!commit(xfolder, fp, g_x_total)) return 0;
+    if (is_bad(xfolder)) bad[0] = 0;
+    return 1;
 }
 static int xfer_thread(SceSize a, void *arg) {
     for (int k = 0; k < NFILES; k++) fd_[k] = -1;

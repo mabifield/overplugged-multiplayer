@@ -3,6 +3,8 @@
 #include "font.h"
 #include "icons.h"
 #include "title.h"
+#include "neon.h"
+#include "intro_tex.h"
 
 typedef struct {
     u16 u, v;
@@ -452,6 +454,92 @@ void ui_textf(int x, int y, u32 c, const char *fmt, ...) {
     mini_vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     ui_text(x, y, c, buf);
+}
+
+// ---- letrero de neón del menú principal (neon.inc): mezcla de luz sumada, algo que la lista normal no hace ----
+static int nx, ny, neon_p, neon_set;
+static u32 lum(float r, float g, float b, float k) {
+    int c[3] = {(int)(r * k * 255.0f), (int)(g * k * 255.0f), (int)(b * k * 255.0f)};
+    for (int i = 0; i < 3; i++) c[i] = c[i] < 0 ? 0 : c[i] > 255 ? 255 : c[i];
+    return 0xFF000000u | ((u32)c[2] << 16) | ((u32)c[1] << 8) | (u32)c[0];
+}
+static void neon_spr(int pal, int x, int y, int w, int h, int u, int v0, int uw, int vh, u32 c) {
+    if (nvtx + 2 > MAX_VTX) return;
+    if (pal != neon_p) { GE(0xB0, (u32)neon_pal[pal]); GE(0xB1, ((u32)neon_pal[pal] >> 8) & 0xF0000); GE(0xC4, 2); neon_p = pal; }
+    Vtx *v = &vtx[nvtx];
+    v[0].u = u; v[0].v = v0; v[0].color = c; v[0].x = x + nx; v[0].y = y + ny; v[0].z = 0;
+    v[1].u = u + uw; v[1].v = v0 + vh; v[1].color = c; v[1].x = x + w + nx; v[1].y = y + h + ny; v[1].z = 0;
+    nvtx += 2; set_mode(1, 0); draw(6, v, 2);
+}
+void ui_neon_begin(int dx, int dy, int set) {                   // set: 0 = letrero del menú, 1 = el grande de la pantalla de inicio
+    const unsigned char *tx = set ? intro_tex : neon_tex;
+    neon_set = set; nx = dx; ny = dy; neon_p = -1; tex_cur = 2; ext_pix = 0;     // la próxima textura propia restaura formato y paleta
+    GE(0xC3, 4); GE(0xC2, 0); GE(0xA0, (u32)tx); GE(0xA8, (((u32)tx >> 8) & 0xF0000) | 256);
+    GE(0xB8, (8 << 8) | 8); GE(0xC6, 0x0101); GE(0xCB, 0);
+    GE(0xE0, 0xFFFFFF); GE(0xE1, 0xFFFFFF);                      // factores fijos = 1
+}
+static void neon_pz_draw(int i, int pal, u32 c) { const short *p = neon_set ? intro_pz[i] : neon_pz[i]; neon_spr(pal, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], c); }
+void ui_neon_off(int i, float a) { GE(0xDF, 0x32); neon_pz_draw(i, i < 4 ? NP_OFF_AMA : NP_OFF_ROJO, ((u32)(int)(a * 255.0f) << 24) | 0xFFFFFF); }
+void ui_neon_on(int i, float k) {
+    GE(0xDF, 0x0000AA);                                          // color + fondo
+    neon_pz_draw(i, i < 4 ? NP_AMA : NP_ROJO, lum(1, 1, 1, k));
+    if (k > 1.05f) neon_pz_draw(i, i < 4 ? NP_AMA : NP_ROJO, lum(1, 1, 1, k - 1.0f));
+}
+void ui_neon_move(int dx, int dy) { nx = dx; ny = dy; }
+void ui_neon_add(int i, int pal, float k) { GE(0xDF, 0x0000AA); neon_pz_draw(i, pal, lum(1, 1, 1, k)); }
+void ui_neon_light(int cx, int cy, int rx, int ry, float r, float g, float b, float k) {
+    GE(0xDF, 0x0000A0);                                          // color * fondo + fondo: ilumina lo que ya hay
+    neon_spr(NP_LUZ, cx - rx, cy - ry, 2 * rx, 2 * ry, 224, 224, 32, 32, lum(r, g, b, k));
+}
+void ui_neon_glow(int cx, int cy, int r, float cr, float g, float b, float k) {
+    GE(0xDF, 0x0000AA);
+    neon_spr(NP_LUZ, cx - r, cy - r, 2 * r, 2 * r, 224, 224, 32, 32, lum(cr, g, b, k));
+}
+typedef struct { u32 color; float x, y, z; } FVtx;                   // mismo tamaño que Vtx; posición con decimales (movimiento fino)
+static int spk0;
+void ui_neon_sparks_begin(void) { spk0 = nvtx; }
+void ui_neon_spark(float x, float y, float tx, float ty, float w, float r, float g, float b) {
+    if (nvtx + 6 > MAX_VTX) return;
+    float ddx = x - tx, ddy = y - ty, m = ddx < 0 ? -ddx : ddx, n = ddy < 0 ? -ddy : ddy, l = m > n ? m + 0.4f * n : n + 0.4f * m;
+    if (l < 0.6f) return;
+    float px = -ddy / l * w, py = ddx / l * w;
+    FVtx *v = (FVtx *)&vtx[nvtx]; u32 c = lum(r, g, b, 1), c2 = lum(r, g * 0.8f, b * 0.5f, 0.55f), z = 0xFF000000;
+    float hx = x - ddx * 0.35f, hy = y - ddy * 0.35f;            // cabeza corta y cola que se afina
+    const float xy[6][2] = {{hx + px, hy + py}, {hx - px, hy - py}, {x, y}, {hx + px, hy + py}, {hx - px, hy - py}, {tx, ty}};
+    const u32 cc[6] = {c, c, c, c2, c2, z};
+    for (int i = 0; i < 6; i++) { v[i].color = cc[i]; v[i].x = xy[i][0] + nx; v[i].y = xy[i][1] + ny; v[i].z = 0; }
+    nvtx += 6;
+}
+// Figuras sueltas con decimales. Mezcla m: 0 normal (alfa), 1 suma luz, 2 color * fondo + fondo. ui_neon_begin() antes.
+static int fx0;
+u32 ui_lum(float r, float g, float b, float k) { return lum(r, g, b, k); }
+void ui_fx_begin(int m) { set_mode(0, 1); GE(0xDF, m == 1 ? 0xAA : m == 2 ? 0xA0 : 0x32); GE(0x12, 0x80019C); fx0 = nvtx; }
+void ui_fx_v(float x, float y, u32 c) {
+    if (nvtx >= MAX_VTX) return;
+    FVtx *v = (FVtx *)&vtx[nvtx++]; v->color = c; v->x = x + nx; v->y = y + ny; v->z = 0;
+}
+void ui_fx_cut(void) { int n = nvtx - fx0; if (n > 2) draw(4, &vtx[fx0], n); fx0 = nvtx; }     // cierra una tira de triángulos
+void ui_fx_end(void) { GE(0x12, 0x80011E); GE(0xDF, 0x32); }
+// Triángulos con textura CLUT8 «swizzled» del juego (256x128) y paleta propia; color 0x80 = tal cual (se puede aclarar hasta el doble).
+typedef struct { u16 u, v; u32 color; float x, y, z; } TVtx;          // 20 bytes: se cuentan en unidades de Vtx al terminar
+static int ft0, ftn;
+void ui_ft_begin(u32 pix, const u32 *pal) {
+    GE(0xC3, 5); GE(0xC2, 1); GE(0xA0, pix); GE(0xA8, ((pix >> 8) & 0xF0000) | 256); GE(0xB8, (7 << 8) | 8); GE(0xC6, 0x0101);
+    GE(0xB0, (u32)pal); GE(0xB1, ((u32)pal >> 8) & 0xF0000); GE(0xC4, 32); GE(0xCB, 0); GE(0xC9, 0x010100);
+    tex_cur = 2; ext_pix = 0; set_mode(1, 1); GE(0xDF, 0x32); GE(0x12, 0x80019E); ft0 = nvtx; ftn = 0;
+}
+void ui_ft_v(float u, float v, float x, float y, u32 c) {
+    if (ft0 + (ftn + 1) * 20 / 16 + 2 > MAX_VTX) return;
+    TVtx *t = (TVtx *)&vtx[ft0] + ftn++; t->u = (u16)u; t->v = (u16)v; t->color = c; t->x = x + nx; t->y = y + ny; t->z = 0;
+}
+void ui_ft_end(void) {
+    ftn -= ftn % 3; if (ftn) draw(3, &vtx[ft0], ftn);
+    nvtx = ft0 + (ftn * 20 + 15) / 16; GE(0xC9, 0x000100); GE(0x12, 0x80011E);
+}
+void ui_neon_end(void) {
+    int n = nvtx - spk0;
+    if (n > 0) { set_mode(0, 1); GE(0xDF, 0x0000AA); GE(0x12, 0x80019C); draw(3, &vtx[spk0], n); GE(0x12, 0x80011E); }
+    GE(0xDF, 0x000032);                                          // la mezcla normal de siempre
 }
 
 void ui_end(void) {

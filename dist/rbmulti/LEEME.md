@@ -1,6 +1,6 @@
 # Rock Band Unplugged (EUR, ULES01243) — Multijugador para 2 en PPSSPP
 
-> Las dos consolas tienen que llevar **la misma versión**: la 1.1 no se conecta con la 1.0.
+> Las dos consolas tienen que llevar **la misma versión**: la 1.1 y la 1.1.1 no se conectan con la 1.0.
 
 Plugin para PPSSPP que añade multijugador (COOP o VERSUS) para dos consolas en la misma red: los dos tocáis **la misma
 canción a la vez**, repartiéndoos los 4 instrumentos (de **1 a 3 cada uno**). Lo que hace tu compañero con sus pistas (aciertos,

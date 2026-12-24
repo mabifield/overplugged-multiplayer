@@ -85,6 +85,7 @@ typedef struct {
 } Pkt;
 
 #define PF_CONTROLS 1                 // flags: estoy en la pantalla de controles (no se puede reanudar)
+#define PF_NODLC    4                 // flags: esta consola no tiene ningún DLC oficial
 #define PF_SOLO     2                 // flags: VERSUS, estoy en mi solo (el otro no lo ve; el caos espera)
 #define PKT_HEAD ((int)(sizeof(Pkt) - sizeof(Event) * MAX_EV))
 
@@ -468,7 +469,7 @@ static u8 my_dead_mask(u32 g);
 static void send_packet(void) {
     static Pkt p;
     u32 g = game_ptr();
-    p.magic = MAGIC; p.ver = PLUGIN_VERSION; p.role = role; p.phase = phase; p.flags = (pc_st || pc_home ? PF_CONTROLS : 0) | (versus && !duel_mode && solo_trk >= 0 ? PF_SOLO : 0);
+    p.magic = MAGIC; p.ver = PLUGIN_VERSION; p.role = role; p.phase = phase; p.flags = (pc_st || pc_home ? PF_CONTROLS : 0) | (versus && !duel_mode && solo_trk >= 0 ? PF_SOLO : 0) | (g_dlc == 2 ? PF_NODLC : 0);
     p.session = session; p.tick = ++tx_tick;
     p.song_hash = song_hash; p.difficulty = difficulty; p.host_mask = host_mask; p.start_rev = start_rev;
     p.setup_open = phase == PH_SETUP;
@@ -1098,9 +1099,11 @@ static void draw_wait_host(void) {
 static const char *song_text_by_hash(u32 hash, int field);
 #define SETUP_GO 9                         // fila del botón «¡A TOCAR!» (solo anfitrión)
 // ¿La canción elegida es una custom y la tenemos igual los dos? (en el reparto)
-enum { SONG_OK, SONG_CHECKING, SONG_MISSING, SONG_DIFF };
+enum { SONG_OK, SONG_CHECKING, SONG_MISSING, SONG_DIFF, SONG_NODLC };
 static void fp_update(void) {                // en cada fotograma del reparto
     const char *f = role == ROLE_HOST ? song_short_name(song_hash) : (peer_valid ? peer.folder : 0);
+    // al empezar, el anfitrión manda ya la carpeta vacía: el invitado se queda con la que tenía (la necesita para cargar)
+    if (role != ROLE_HOST && my_folder[0] && !(f && f[0])) f = my_folder;
     char tmp[FP_NAME]; strncpy(tmp, f ? f : "", FP_NAME); tmp[FP_NAME - 1] = 0;
     for (int i = 0; tmp[i]; i++) if (tmp[i] >= 'a' && tmp[i] <= 'z') tmp[i] -= 32;
     if (memcmp(tmp, my_folder, FP_NAME)) { memcpy(my_folder, tmp, FP_NAME); fp_reset(); }
@@ -1110,12 +1113,13 @@ static int song_check(void) {
     if (!peer_valid || my_fp == FP_WAIT || peer.phase != PH_SETUP || peer.song_hash != song_hash
         || peer.fp == FP_WAIT || memcmp(peer.folder, my_folder, FP_NAME)) return SONG_CHECKING;
     u32 h = role == ROLE_HOST ? my_fp : peer.fp, c = role == ROLE_HOST ? peer.fp : my_fp;
+    if (h > FP_NONE && (role == ROLE_HOST ? peer.flags & PF_NODLC : g_dlc == 2)) return SONG_NODLC;
     if (h == c) return SONG_OK;              // iguales, u oficial en los dos
     return c == FP_NONE ? SONG_MISSING : SONG_DIFF;
 }
 static int setup_can_go(void) { return popcount4(host_mask) >= 1 && popcount4(host_mask) <= 3 && peer_valid && song_check() == SONG_OK; }
 static int x_can_send(void) { int c = song_check(); return !x_id && !g_x_busy && (c == SONG_MISSING || c == SONG_DIFF) && my_fp > FP_NONE; }
-static int x_t;
+static int x_t, x_broken;
 // Envío en el reparto. Devuelve 1 si la pantalla la ocupa la pregunta del invitado.
 static int x_tick(u32 *pressed) {
     if (role == ROLE_HOST) {
@@ -1138,8 +1142,8 @@ static int x_tick(u32 *pressed) {
         x_id = peer.x_id; x_started = 0; x_state = XS_FAIL;
         if (!customs_ready()) set_toast("Actualiza el plugin rbcustoms para recibirla");
         else if (g_recv_n >= RECV_MAX) set_toast("Demasiadas canciones recibidas: revisa la lista");
-        else if (c == SONG_DIFF) x_state = XS_ASK;
-        else if (c == SONG_MISSING) x_state = XS_RECV;
+        else if (c == SONG_DIFF) { x_broken = 0; x_state = XS_ASK; }
+        else if (c == SONG_MISSING) { x_broken = custom_broken(my_folder); x_state = x_broken ? XS_ASK : XS_RECV; }
     }
     if (x_id && x_state == XS_RECV) {
         if (*pressed & PSP_CTRL_CIRCLE) { *pressed = 0; g_x_stop = 1; x_state = XS_FAIL; set_toast("Envío cancelado"); return 0; }
@@ -1152,13 +1156,19 @@ static int x_tick(u32 *pressed) {
     return x_id && x_state == XS_ASK;
 }
 static void draw_xask(void) {
-    panel(76, 62, 328, 148, "VERSIÓN DISTINTA");
+    panel(76, 62, 328, 148, x_broken ? "CANCIÓN DAÑADA" : "VERSIÓN DISTINTA");
     const char *t = song_text_by_hash(song_hash, 0);
     rb_textc(240, 97, 0xFFFFFFFF, t ? t : song_name);
-    ui_textc(240, 118, C_DIM, "La tuya no es igual que la del anfitrión.");
-    ui_textc(240, 136, C_TEXT, "Usarás la suya solo en esta sesión.");
-    ui_textc(240, 154, C_OK, "La tuya se queda como está.");
-    help(92, 190, "× Vale   ○ No, gracias");
+    if (x_broken) {
+        ui_textc(240, 118, C_WARN, "Tu copia está dañada y el juego no puede abrirla.");
+        ui_textc(240, 136, C_TEXT, "¿Borrarla y descargarla otra vez?");
+        help(92, 190, "× Borrar y descargar   ○ No, gracias");
+    } else {
+        ui_textc(240, 118, C_DIM, "La tuya no es igual que la del anfitrión.");
+        ui_textc(240, 136, C_TEXT, "Usarás la suya solo en esta sesión.");
+        ui_textc(240, 154, C_OK, "La tuya se queda como está.");
+        help(92, 190, "× Vale   ○ No, gracias");
+    }
     if (g_pad.pressed & PSP_CTRL_CROSS) x_state = XS_RECV;
     else if (g_pad.pressed & PSP_CTRL_CIRCLE) x_state = XS_FAIL;
 }
@@ -1268,6 +1278,7 @@ static void draw_setup(void) {
     const char *info = 0; u32 ic = C_DIM;
     if (popcount4(host_mask) < 1 || popcount4(host_mask) > 3) { info = "Cada uno tiene que llevar al menos 1 instrumento"; ic = C_WARN; }
     else if (host && !peer_valid) { info = "Esperando a tu compañero…"; ic = C_WARN; }
+    else if (song_check() == SONG_NODLC) { info = host ? "A tu compañero le falta un DLC oficial: sin él no salen las customs" : "Te falta un DLC oficial del juego: sin él no salen las customs"; ic = C_WARN; }
     else if (song_check() == SONG_MISSING) { info = host ? "Tu compañero no tiene esta canción" : "No tienes esta canción: te la puede enviar el anfitrión"; ic = C_WARN; }
     else if (song_check() == SONG_DIFF) { info = "Tenéis versiones distintas de esta canción"; ic = C_WARN; }
     else if (song_check() == SONG_CHECKING) info = "Comprobando la canción…";
@@ -3907,11 +3918,15 @@ static void tick_load(void) {
         static Step conf_rw[3];
         memcpy(conf_rw, conf, sizeof(conf));
         conf_rw[0].arg = difficulty;
-        if (load_custom && role == ROLE_CLIENT) { int r = customs_refresh(load_folder); logf("mp: rbcustoms %s = %d", load_folder, r); }
-        if (!song_short_name(song_hash)) {      // no la tengo (DLC que falta)
+        int rota = 0;                           // rbcustoms dice que el juego no la puede usar: ni intentarlo
+        if (load_custom && role == ROLE_CLIENT && customs_ready()) {
+            int r = customs_refresh(load_folder); logf("mp: rbcustoms %s = %d", load_folder, r);
+            if (!r) { rota = 1; fp_mark_bad(load_folder); }
+        }
+        if (rota || !song_short_name(song_hash)) {      // no la tengo (DLC que falta) o está dañada
             logf("mp: no tengo la cancion %08x", song_hash);
             nosong = 1; phase = PH_END; my_mask = 0;
-            set_toast("No tienes esta canción");
+            set_toast(rota ? "Tu copia está dañada: elegidla otra vez" : "No tienes esta canción");
             macro_run(mac_back_to_main);
             break;
         }
@@ -3922,6 +3937,18 @@ static void tick_load(void) {
     }
     case 3:   // esperar a que arranque la canción y pausarla enseguida
         if (macro_busy()) break;
+        // El juego no ha podido cargarla (aviso «Se ha extraído el Memory Stick»): se lo digo al compañero, que si no
+        // espera para siempre, y cierro el aviso; el juego vuelve solo a los menús.
+        if (top_is("Popup")) {
+            if (!nosong) { nosong = 1; logf("mp: el juego no ha podido cargar la cancion"); set_toast("No se ha podido cargar la canción");
+                if (load_custom && role == ROLE_CLIENT) fp_mark_bad(load_folder); }
+            if (frame % 60 == 0) g_inject_make = PSP_CTRL_CROSS;
+            break;
+        }
+        if (nosong) {
+            if (top_is("MainMenu") || top_is("QuickPlaySelect")) { my_mask = 0; summary_on = 0; phase = PH_END; }
+            break;
+        }
         apply_mode_flags();
         if (g && top_is("HUD") && R32(G_SONG_STARTED) && GAME_TIME_MS(g) > 1.0f) {
             if ((int)GAME_TRACK(g) != first_own_track() && !(my_mask & (1 << GAME_TRACK(g)))) bm_set_track(first_own_track());
@@ -3951,6 +3978,7 @@ static void tick_resume(void) {
     }
 }
 
+static int it_hold, it_again;
 void mp_debug_poll(void) {
     g_dbg.phase = phase; g_dbg.role = role; g_dbg.my_mask = my_mask; g_dbg.host_mask = host_mask; g_dbg.frame = frame;
     g_dbg.net_state = g_net_state; g_dbg.net_peers = g_net_peers;
@@ -3972,6 +4000,7 @@ void mp_debug_poll(void) {
     case 1: my_mask = g_dbg.arg[0]; phase = g_dbg.arg[0] ? PH_PLAY : PH_OFF; break;        // prueba local sin red
     case 2: { float ms; memcpy(&ms, &g_dbg.arg[4], 4); inject_event(g_dbg.arg[0], g_dbg.arg[1], g_dbg.arg[2], g_dbg.arg[3], ms); break; }
     case 3: bm_set_track(g_dbg.arg[0]); break;
+    case 40: it_hold = g_dbg.arg[0]; if (g_dbg.arg[1]) it_again = 1; break;                 // pruebas: congelar la pantalla de inicio en ese milisegundo / repetirla
     case 20: bm_request_track(g_dbg.arg[0]); break;                                        // pruebas: cambio de pista del jugador
     case 4: start_session(g_dbg.arg[0]); g_block_input = 1; break;                         // 1 anfitrión, 2 invitado
     case 5: g_inject_make = g_dbg.arg[0]; break;
@@ -4027,6 +4056,8 @@ void mp_watchdog(void) {
 
 #include "practice.inc"
 #include "native_menu.inc"
+#include "neon.inc"
+#include "intro.inc"
 
 void mp_frame(void) {
     frame++;
@@ -4034,6 +4065,8 @@ void mp_frame(void) {
     u32 pressed = g_pad.pressed;
     g_combo_ok = 0; g_mirror = 0; g_radio = 0;
     ui_begin();
+    neon_frame();
+    intro_frame();
     menu_native_tick();
     dia_list_tick();
     pr_text_tick(phase == PH_OFF && pa_ok);    // «PRÁCTICA» en la pantalla de canción fallada

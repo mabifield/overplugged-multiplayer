@@ -10,7 +10,7 @@ done
 [ -n "$PSP" ] || { echo "No encuentro la carpeta PSP de PPSSPP (ábrelo una vez antes)."; exit 1; }
 if pgrep -x PPSSPPSDL >/dev/null || pgrep -x PPSSPPQt >/dev/null; then echo "Cierra PPSSPP antes de instalar."; exit 1; fi
 mkdir -p "$PSP/PLUGINS/rbmulti"
-cp "$DIR/plugin.ini" "$DIR/rbmulti.prx" "$DIR/LEEME.md" "$PSP/PLUGINS/rbmulti/"
+cp "$DIR/plugin.ini" "$DIR/rbmulti.prx" "$DIR/intro.snd" "$DIR/LEEME.md" "$PSP/PLUGINS/rbmulti/"
 INI="$PSP/SYSTEM/ppsspp.ini"
 cp "$INI" "$INI.antes-de-rbmulti.$(date +%Y%m%d-%H%M%S)"
 poner() {  # clave valor (estas claves solo existen una vez en el ini)

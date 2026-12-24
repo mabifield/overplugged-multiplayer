@@ -165,7 +165,10 @@ int pa_song_len_s(void);                // duración en segundos
 enum { FP_WAIT = 0, FP_NONE = 1 };      // calculando / no es una custom (o no está); otro valor = huella
 u32 fp_get(const char *folder);
 void fp_reset(void);
+void fp_mark_bad(const char *folder);   // el juego no la ha podido cargar
 void fp_tick(void);                     // hilo de red
+int custom_broken(const char *folder);  // la carpeta está, pero el juego no puede usarla
+extern volatile int g_dlc;              // 1 = hay algún DLC oficial, 2 = no (sin ellos no salen las customs)
 // canciones recibidas del anfitrión
 #define RECV_MAX 32
 typedef struct { char folder[FP_NAME], title[FP_NAME], artist[FP_NAME]; u32 fp, size; u8 had_own, keep, pad[2]; } Recv;
@@ -212,6 +215,20 @@ int ui_text(int x, int y, u32 abgr, const char *utf8);       // devuelve el anch
 int ui_text_w(const char *utf8);
 void ui_textc(int cx, int y, u32 abgr, const char *utf8);    // centrado en cx
 void ui_textf(int x, int y, u32 abgr, const char *fmt, ...);
+void ui_neon_begin(int dx, int dy, int set);        // letrero de neón del menú principal (neon.inc)
+void ui_neon_off(int i, float a);
+void ui_neon_on(int i, float k);
+void ui_neon_light(int cx, int cy, int rx, int ry, float r, float g, float b, float k);
+void ui_neon_glow(int cx, int cy, int r, float cr, float g, float b, float k);
+void ui_neon_sparks_begin(void);
+void ui_neon_spark(float x, float y, float tx, float ty, float w, float r, float g, float b);
+enum { NP_AMA, NP_ROJO, NP_OFF_AMA, NP_OFF_ROJO, NP_LUZ, NP_BLA };   // paletas del letrero (neon.h)
+void ui_neon_end(void);
+void ui_neon_move(int dx, int dy);
+void ui_neon_add(int i, int pal, float k);
+u32 ui_lum(float r, float g, float b, float k);
+void ui_fx_begin(int m); void ui_fx_v(float x, float y, u32 c); void ui_fx_cut(void); void ui_fx_end(void);
+void ui_ft_begin(u32 pix, const u32 *pal); void ui_ft_v(float u, float v, float x, float y, u32 c); void ui_ft_end(void);
 void ui_end(void);                      // publica la lista (hilo principal)
 void ui_flip(void *fb, int bufw, int pixfmt);   // la encola (desde SetFrameBuf, sin esperar)
 int ui_used(void);

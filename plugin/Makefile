@@ -9,7 +9,7 @@ CFLAGS  = -O2 -G0 -Wall -Wno-unused-function -fno-builtin -ffreestanding -fno-st
           -I$(PSPSDK)/include -Isrc -D_PSP_FW_VERSION=660
 LDFLAGS = -specs=$(PSPSDK)/lib/prxspecs -Wl,-q,-T$(PSPSDK)/lib/linkfile.prx -nostartfiles -nostdlib \
           -L$(PSPSDK)/lib -Wl,-zmax-page-size=128
-LIBS    = -lpspnet_apctl -lpspnet_inet -lpspnet -lpsputility -lpspwlan -lpspatrac3 -lpspge -lpspdisplay -lpspctrl -lpspuser -lgcc
+LIBS    = -lpspnet_apctl -lpspnet_inet -lpspnet -lpsputility -lpspwlan -lpspatrac3 -lpspaudio -lpspge -lpspdisplay -lpspctrl -lpspuser -lgcc
 
 all: $(TARGET).prx
 
